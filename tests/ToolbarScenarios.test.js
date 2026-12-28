@@ -21,7 +21,12 @@ async function setup(opts = {}) {
     const app = {
         vault: { read: async () => "", modify: async () => {}, getAbstractFileByPath: () => null },
         metadataCache: { getFileCache: () => ({ embeds: [] }) },
-        workspace: { getActiveViewOfType: () => (opts.noView ? null : view), on: () => {}, off: () => {} },
+        workspace: {
+            getLeavesOfType: () => [],
+            getActiveViewOfType: () => (opts.noView ? null : view),
+            on: () => {},
+            off: () => {},
+        },
     };
     const plugin = new ReadingHighlighterPlugin(app, { id: "t", version: "0" });
     await plugin.loadSettings();

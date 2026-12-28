@@ -1,21 +1,25 @@
 import { App, Modal, TextAreaComponent } from "obsidian";
+import { growWithContent, submitOnEnter } from "../ui/noteInput";
 
 /**
- * Modal for adding annotations/comments to highlighted text.
- * Comments are added as footnotes at the bottom of the document.
+ * Modal for writing the annotation of a passage, a new one or the one it has.
+ * Annotations are footnotes at the bottom of the document.
  */
 export class AnnotationModal extends Modal {
-    onSubmit: (comment: string) => void | Promise<void>;
+    onSubmit: (comment: string) => void;
+    original: string;
     comment: string;
 
-    constructor(app: App, onSubmit: (comment: string) => void | Promise<void>) {
+    constructor(app: App, onSubmit: (comment: string) => void, existing = "") {
         super(app);
         this.onSubmit = onSubmit;
-        this.comment = "";
+        this.original = existing;
+        this.comment = existing;
     }
 
     onOpen() {
         const { contentEl } = this;
+        const editing = this.original !== "";
         this.modalEl.addClass("reading-highlighter-annotation-modal");
 
         // Add class to container to manage animations
@@ -24,30 +28,27 @@ export class AnnotationModal extends Modal {
             modalContainer.classList.add("reading-highlighter-modal-container");
         }
 
-        contentEl.createEl("h2", { text: "Add annotation" });
+        contentEl.createEl("h2", { text: editing ? "Edit annotation" : "Add annotation" });
 
         contentEl.createEl("p", {
-            text: "Your comment will be added as a footnote at the bottom of the document.",
+            text: editing
+                ? "Stored as a footnote at the bottom of the document. Clear the text to remove it."
+                : "Your comment will be added as a footnote at the bottom of the document.",
             cls: "annotation-description",
         });
 
         const textArea = new TextAreaComponent(contentEl);
         textArea.inputEl.addClass("annotation-textarea");
         textArea.setPlaceholder("Enter your annotation...");
+        textArea.setValue(this.comment);
         textArea.onChange((value) => {
             this.comment = value;
         });
+        growWithContent(textArea.inputEl);
+        submitOnEnter(textArea.inputEl, () => this.submit());
 
         // Focus the textarea
         window.setTimeout(() => textArea.inputEl.focus(), 50);
-
-        // Handle Enter to submit (Shift+Enter for newline)
-        textArea.inputEl.addEventListener("keydown", (e) => {
-            if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                this.submit();
-            }
-        });
 
         // Footer with buttons
         const footer = contentEl.createDiv({ cls: "modal-footer" });
@@ -55,14 +56,13 @@ export class AnnotationModal extends Modal {
         const cancelBtn = footer.createEl("button", { text: "Cancel" });
         cancelBtn.onclick = () => this.close();
 
-        const submitBtn = footer.createEl("button", { text: "Add annotation", cls: "mod-cta" });
+        const submitBtn = footer.createEl("button", { text: editing ? "Save" : "Add annotation", cls: "mod-cta" });
         submitBtn.onclick = () => this.submit();
     }
 
     submit() {
-        if (this.comment.trim()) {
-            void this.onSubmit(this.comment.trim());
-        }
+        const comment = this.comment.trim();
+        if (comment !== this.original.trim()) this.onSubmit(comment);
         this.close();
     }
 

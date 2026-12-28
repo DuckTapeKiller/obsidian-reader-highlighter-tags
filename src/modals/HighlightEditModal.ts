@@ -1,13 +1,16 @@
 import { Modal, Setting, TFile } from "obsidian";
 import type ReadingHighlighterPlugin from "../main";
 import { TagSuggestModal } from "./TagSuggestModal";
+import { growWithContent } from "../ui/noteInput";
 import {
     parseHighlights,
     findHighlightById,
+    locateHighlight,
     removeHighlightFromRaw,
     updateHighlightAnnotationInRaw,
     updateHighlightColorInRaw,
     updateHighlightTagsInRaw,
+    type Highlight,
 } from "../utils/highlights";
 import { COLOR_LABELS, HIGHLIGHT_COLORS, isHighlightColor, type HighlightColor } from "../utils/colors";
 
@@ -20,7 +23,7 @@ interface EditState {
 export class HighlightEditModal extends Modal {
     plugin: ReadingHighlighterPlugin;
     file: TFile;
-    highlightId: string;
+    highlight: Highlight;
     onApplied: (raw: string) => void;
     state: EditState;
     tagsInput!: HTMLInputElement;
@@ -29,13 +32,13 @@ export class HighlightEditModal extends Modal {
     constructor(
         plugin: ReadingHighlighterPlugin,
         file: TFile,
-        highlightId: string,
+        highlight: Highlight,
         onApplied: (raw: string) => void = () => {}
     ) {
         super(plugin.app);
         this.plugin = plugin;
         this.file = file;
-        this.highlightId = highlightId;
+        this.highlight = highlight;
         this.onApplied = onApplied;
 
         this.state = {
@@ -64,12 +67,13 @@ export class HighlightEditModal extends Modal {
         }
 
         const parsed = parseHighlights(raw);
-        const highlight = findHighlightById(parsed, this.highlightId);
+        const highlight = locateHighlight(parsed, this.highlight);
         if (!highlight) {
             contentEl.createDiv({ cls: "highlight-edit-error", text: "Highlight not found (it may have moved)." });
             return;
         }
 
+        this.highlight = highlight;
         this.state.color = highlight.color;
         this.state.tags = highlight.tagsText || "";
         this.state.annotation = highlight.annotation || "";
@@ -121,13 +125,14 @@ export class HighlightEditModal extends Modal {
 
         const annotationSetting = new Setting(contentEl)
             .setName("Annotation")
-            .setDesc("Stored as a standard footnote definition in the note.");
+            .setDesc("Stored as a standard footnote definition in the note.")
+            .setClass("highlight-edit-annotation");
 
         this.annotationInput = annotationSetting.controlEl.createEl("textarea", {
             cls: "highlight-edit-annotation-input",
         });
-        this.annotationInput.rows = 3;
         this.annotationInput.value = this.state.annotation;
+        growWithContent(this.annotationInput);
         this.annotationInput.oninput = (e) => {
             this.state.annotation = (e.target as HTMLTextAreaElement).value;
         };
@@ -151,7 +156,7 @@ export class HighlightEditModal extends Modal {
             const finalRaw = await this.app.vault.process(this.file, (data) => {
                 let raw = data;
                 const parsed = parseHighlights(raw);
-                const highlight = findHighlightById(parsed, this.highlightId);
+                const highlight = locateHighlight(parsed, this.highlight);
                 if (!highlight) {
                     throw new Error("Highlight not found (it may have moved).");
                 }
@@ -165,7 +170,7 @@ export class HighlightEditModal extends Modal {
 
                 // Re-parse after potential length changes
                 let updatedParsed = parseHighlights(raw);
-                let updatedHighlight = findHighlightById(updatedParsed, this.highlightId);
+                let updatedHighlight = findHighlightById(updatedParsed, highlight.id);
                 if (!updatedHighlight) {
                     throw new Error("Highlight not found after tag update.");
                 }
@@ -177,13 +182,13 @@ export class HighlightEditModal extends Modal {
                 }
 
                 updatedParsed = parseHighlights(raw);
-                updatedHighlight = findHighlightById(updatedParsed, this.highlightId);
+                updatedHighlight = findHighlightById(updatedParsed, highlight.id);
                 if (!updatedHighlight) {
                     throw new Error("Highlight not found after style update.");
                 }
 
-                raw = updateHighlightAnnotationInRaw(raw, updatedHighlight, this.state.annotation);
-                return raw;
+                if (this.state.annotation.trim() === this.highlight.annotation) return raw;
+                return updateHighlightAnnotationInRaw(raw, updatedHighlight, this.state.annotation);
             });
 
             await this.plugin.recordUndoResult(this.file, finalRaw);

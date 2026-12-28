@@ -2,10 +2,17 @@ import { ItemView, MarkdownView, Menu, MenuItem, Platform, WorkspaceLeaf, TFile,
 import type ReadingHighlighterPlugin from "../main";
 import { getHighlightsFromContent } from "../utils/export";
 import type { Highlight } from "../utils/highlights";
-import { parseHighlights, findHighlightById, removeHighlightFromRaw } from "../utils/highlights";
+import {
+    parseFootnoteRefs,
+    parseFootnotes,
+    parseHighlights,
+    locateHighlight,
+    removeHighlightFromRaw,
+} from "../utils/highlights";
 import type { HighlightWithFile } from "../utils/canvas";
-import { HighlightEditModal } from "../modals/HighlightEditModal";
+import { markOfHighlight, stripMarkdown } from "../utils/renderedHighlights";
 import { BulkRecolorModal } from "../modals/BulkRecolorModal";
+import { growWithContent, submitOnEnter } from "../ui/noteInput";
 
 export const HIGHLIGHT_NAVIGATOR_VIEW = "highlight-navigator";
 
@@ -20,6 +27,20 @@ interface NavFootnote {
 type NavItem = Highlight | NavFootnote;
 type ListType = "highlights" | "footnotes";
 
+/** The note being written in the panel, kept while the list is drawn again. */
+interface NoteDraft {
+    file: TFile;
+    /** The highlight it annotates, or null for a footnote on its own. */
+    highlight: Highlight | null;
+    /** The footnote being edited, or null for a new one. */
+    footnoteId: string | null;
+    original: string;
+    text: string;
+}
+
+/** How long a tap waits, in milliseconds, for the second one of a double tap. */
+const DOUBLE_TAP_MS = 300;
+
 /**
  * Enhanced Sidebar view that displays all highlights and footnotes in the current document.
  * Includes tabbed switching and split views for premium navigator experience.
@@ -31,6 +52,13 @@ export class HighlightNavigatorView extends ItemView {
     currentFile: TFile | null;
     viewMode: string;
     searchQuery: string;
+    draft: NoteDraft | null = null;
+    /** The text box of `draft`, while it is in the list. */
+    draftInput: HTMLTextAreaElement | null = null;
+    /** A tap on a phone waiting to see if it is a double tap. */
+    pendingTap: { key: string; timer: number } | null = null;
+    /** Obsidian's jump to a footnote, waiting for its reference to be drawn. */
+    footnoteJump: number | null = null;
 
     constructor(leaf: WorkspaceLeaf, plugin: ReadingHighlighterPlugin) {
         super(leaf);
@@ -163,6 +191,8 @@ export class HighlightNavigatorView extends ItemView {
             }
 
             targetFile = view.file;
+            // The note being written belongs to the file being left.
+            await this.saveDraft();
         }
 
         this.currentFile = targetFile;
@@ -179,46 +209,32 @@ export class HighlightNavigatorView extends ItemView {
     }
 
     getFootnotesFromContent(raw: string): NavFootnote[] {
-        const lines = raw.split("\n");
+        const definitions = parseFootnotes(raw);
 
-        // Pass 1: collect definitions `[^id]: text` (one per line).
-        const definitions: { id: string; text: string; line: number }[] = [];
-        const definedIds = new Set<string>();
-        lines.forEach((line, lineIdx) => {
-            const match = line.match(/^\s*\[\^([^\]]+)\]:\s*(.+)$/);
-            if (match) {
-                definitions.push({ id: match[1], text: match[2].trim(), line: lineIdx });
-                definedIds.add(match[1]);
-            }
-        });
-
-        // Pass 2: walk inline references `[^id]` (the `(?!:)` lookahead skips
-        // definitions) in document order. This reproduces Obsidian's Reading
-        // View numbering: each *defined* id gets the next sequential number on
-        // its first appearance; repeats reuse it; undefined refs (e.g. `[^foo]`
-        // with no definition) render as plain text and get no number. We also
-        // record the first reference line as the jump target, since the
+        // Walk the references in document order. This reproduces Obsidian's
+        // Reading View numbering: each *defined* id gets the next sequential
+        // number on its first appearance; repeats reuse it; undefined refs (e.g.
+        // `[^foo]` with no definition) render as plain text and get no number.
+        // The first reference's line is also the jump target, since the
         // reference lives in the body and scrolls reliably (the definition
         // section at the bottom is not line-addressable in Reading View).
         const displayNumberById = new Map<string, number>();
         const refLineById = new Map<string, number>();
-        let nextNumber = 1;
-        lines.forEach((line, lineIdx) => {
-            const refRe = /\[\^([^\]]+)\](?!:)/g;
-            let m: RegExpExecArray | null;
-            while ((m = refRe.exec(line)) !== null) {
-                const id = m[1];
-                if (!definedIds.has(id)) continue;
-                if (!refLineById.has(id)) refLineById.set(id, lineIdx);
-                if (!displayNumberById.has(id)) displayNumberById.set(id, nextNumber++);
-            }
-        });
+        for (const { id, line } of parseFootnoteRefs(raw)) {
+            if (!definitions.has(id) || displayNumberById.has(id)) continue;
+            refLineById.set(id, line);
+            displayNumberById.set(id, displayNumberById.size + 1);
+        }
 
-        let footnotes: NavFootnote[] = definitions.map((def) => ({
-            ...def,
-            displayNumber: displayNumberById.has(def.id) ? displayNumberById.get(def.id) : null,
-            refLine: refLineById.has(def.id) ? refLineById.get(def.id) : def.line,
-        }));
+        let footnotes: NavFootnote[] = [...definitions.values()]
+            .filter((def) => def.text)
+            .map((def) => ({
+                id: def.id,
+                text: def.text,
+                line: def.line,
+                displayNumber: displayNumberById.get(def.id) ?? null,
+                refLine: refLineById.get(def.id) ?? def.line,
+            }));
 
         // Orphan handling is SCOPED, so normal notes are never affected.
         // "Grouped-notes style" notes — i.e. the Obsidian Web Clipper output,
@@ -228,7 +244,7 @@ export class HighlightNavigatorView extends ItemView {
         // entry has a clean sequential number matching Reading View. A normal,
         // hand-written note has no `[^0]` marker, so all of its definitions stay
         // visible exactly as before (orphans show their `[^id]`).
-        const isGroupedNotesStyle = definedIds.has("0");
+        const isGroupedNotesStyle = definitions.has("0");
         if (isGroupedNotesStyle) {
             footnotes = footnotes.filter((f) => f.displayNumber != null);
         }
@@ -250,29 +266,107 @@ export class HighlightNavigatorView extends ItemView {
         container.createDiv({ cls: "highlight-navigator-empty", text: message });
     }
 
-    stripMarkdown(text: string): string {
-        if (!text) return "";
-        return text
-            .replace(/\[\[(?:(?:[^\]|]|\](?!\]))+\|)?((?:[^\]]|\](?!\]))+)\]\]/g, "$1") // [[Link]] or [[Link|Alias]] -> Link/Alias
-            .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1") // [Link](URL) -> Link
-            .replace(/[*_~`]+/g, ""); // Bold, Italics, Strikethrough, Code
+    /** The settings changed: the layout of the "Both" view is one of them. */
+    settingsChanged() {
+        if (this.currentFile) this.renderContent();
     }
 
     renderContent() {
-        this.contentEl.empty();
-        this.contentEl.removeClass("split-view");
+        const { contentEl } = this;
+        // Drawing the list again must not disturb a note being written.
+        const input = this.draftInput;
+        const typing = input?.isConnected && input.ownerDocument.activeElement === input;
+        const selection: [number, number] | null = typing ? [input.selectionStart, input.selectionEnd] : null;
+        this.draftInput = null;
+        const found = this.followDraft();
+
+        contentEl.empty();
+        contentEl.removeClass("split-view");
 
         if (this.viewMode === "highlights") {
-            this.renderList(this.contentEl, this.highlights, "highlights");
+            this.renderList(contentEl, this.highlights, "highlights");
         } else if (this.viewMode === "footnotes") {
-            this.renderList(this.contentEl, this.footnotes, "footnotes");
+            this.renderList(contentEl, this.footnotes, "footnotes");
+        } else if (this.viewMode === "split" && this.plugin.settings.annotationsUnderHighlights) {
+            this.renderInterleaved(contentEl);
         } else if (this.viewMode === "split") {
-            this.contentEl.addClass("split-view");
-            const topHalf = this.contentEl.createDiv({ cls: "split-half split-top" });
-            const bottomHalf = this.contentEl.createDiv({ cls: "split-half split-bottom" });
+            contentEl.addClass("split-view");
+            const topHalf = contentEl.createDiv({ cls: "split-half split-top" });
+            const bottomHalf = contentEl.createDiv({ cls: "split-half split-bottom" });
             this.renderList(topHalf, this.highlights, "highlights");
             this.renderList(bottomHalf, this.footnotes, "footnotes");
         }
+
+        this.placeLostDraft(found);
+        const drawn = this.currentDraftInput();
+        if (drawn && selection) {
+            drawn.focus({ preventScroll: true });
+            drawn.setSelectionRange(selection[0], selection[1]);
+        }
+    }
+
+    currentDraftInput(): HTMLTextAreaElement | null {
+        return this.draftInput;
+    }
+
+    /** The footnotes of a highlight, as the list shows them. */
+    notesOf(highlight: Highlight): NavFootnote[] {
+        const ids = new Set(highlight.footnoteRefs.map((ref) => ref.id));
+        return this.footnotes.filter((footnote) => ids.has(footnote.id));
+    }
+
+    /**
+     * Both lists as one: each highlight with its annotations below it, then the
+     * footnotes that belong to no highlight.
+     */
+    renderInterleaved(container: HTMLElement) {
+        const matches = (item: NavItem) => !this.searchQuery || item.text.toLowerCase().includes(this.searchQuery);
+        const attached = new Set(this.highlights.flatMap((h) => h.footnoteRefs.map((ref) => ref.id)));
+        const others = this.footnotes.filter((footnote) => !attached.has(footnote.id));
+
+        // A match in an annotation brings the highlight it is about with it.
+        const highlights = this.highlights.filter((h) => matches(h) || this.notesOf(h).some(matches));
+        const otherMatches = others.filter(matches);
+
+        if (!highlights.length && !otherMatches.length) {
+            this.showEmpty(
+                this.searchQuery ? `No matches for "${this.searchQuery}".` : "No highlights or footnotes found.",
+                container
+            );
+            return;
+        }
+
+        if (highlights.length) {
+            this.renderStats(container, highlights.length, this.highlights.length, "highlight");
+            const list = container.createDiv({ cls: "highlight-navigator-list" });
+            highlights.forEach((highlight, index) => {
+                const entry = list.createDiv({ cls: "highlight-navigator-entry" });
+                this.renderHighlight(entry, highlight, index + 1);
+                for (const footnote of this.notesOf(highlight)) {
+                    if (this.isDraft(highlight, footnote.id)) this.renderDraft(entry);
+                    else this.renderFootnote(entry, footnote, highlight);
+                }
+                // A new annotation, or one whose footnote has no text to list.
+                if (this.isDraft(highlight, this.draft?.footnoteId ?? null)) this.renderDraft(entry);
+            });
+        }
+        if (otherMatches.length) {
+            this.renderStats(
+                container,
+                otherMatches.length,
+                others.length,
+                highlights.length ? "other footnote" : "footnote"
+            );
+            const list = container.createDiv({ cls: "highlight-navigator-list" });
+            otherMatches.forEach((footnote) => this.renderFootnoteOrDraft(list, footnote));
+        }
+    }
+
+    renderStats(container: HTMLElement, shown: number, total: number, noun: string) {
+        const filtered = this.searchQuery && shown !== total ? ` (filtered from ${total})` : "";
+        container
+            .createDiv({ cls: "highlight-navigator-stats" })
+            .createSpan({ text: `${shown} ${noun}${shown === 1 ? "" : "s"}${filtered}` });
     }
 
     renderList(container: HTMLElement, items: NavItem[], type: ListType) {
@@ -291,99 +385,224 @@ export class HighlightNavigatorView extends ItemView {
             return;
         }
 
-        const title = type === "highlights" ? "Highlights" : "Footnotes";
-        const stats = container.createDiv({ cls: "highlight-navigator-stats" });
-
-        let statsText = `${filteredItems.length} ${title.toLowerCase()}`;
-        if (this.searchQuery && filteredItems.length !== items.length) {
-            statsText += ` (filtered from ${items.length})`;
-        }
-        stats.createSpan({ text: statsText });
+        this.renderStats(
+            container,
+            filteredItems.length,
+            items.length,
+            type === "highlights" ? "highlight" : "footnote"
+        );
 
         const list = container.createDiv({ cls: "highlight-navigator-list" });
-        const fragment = createFragment();
-
         filteredItems.forEach((item, index) => {
-            const el = fragment.createDiv({ cls: "highlight-navigator-item" });
-
             if (type === "highlights") {
                 const highlight = item as Highlight;
-                // Color indicator
-                if (highlight.color) {
-                    el.createSpan({
-                        cls: "highlight-color-dot highlight-swatch reading-highlighter-swatch",
-                        attr: { "data-highlight": highlight.color },
-                    });
-                } else {
-                    // In the theme's default colour, drawn as the research view
-                    // draws it.
-                    el.createSpan({
-                        cls: "highlight-color-dot highlight-swatch reading-highlighter-swatch",
-                        attr: { "data-highlight": "plain" },
-                    });
-                }
+                this.renderHighlight(list, highlight, index + 1);
+                if (this.draft?.highlight && this.isDraft(highlight, this.draft.footnoteId)) this.renderDraft(list);
             } else {
-                const footnote = item as NavFootnote;
-                // Footnote indicator: show the number Obsidian renders in
-                // Reading View (sequential by first appearance), not the literal
-                // id — those differ for out-of-order names (e.g. Wikipedia
-                // imports). The source id is kept in a tooltip. Unreferenced
-                // definitions have no rendered number, so fall back to `[^id]`.
-                const idSpan = el.createSpan({ cls: "footnote-id" });
-                idSpan.textContent =
-                    footnote.displayNumber != null ? `${footnote.displayNumber} ` : `[^${footnote.id}] `;
-                idSpan.setAttribute("title", `[^${footnote.id}]`);
+                this.renderFootnoteOrDraft(list, item as NavFootnote);
             }
+        });
+    }
 
-            const textSpan = el.createSpan({ cls: "highlight-text" });
-            textSpan.textContent = this.stripMarkdown(item.text);
+    renderHighlight(parent: HTMLElement, highlight: Highlight, number: number) {
+        const el = parent.createDiv({ cls: "highlight-navigator-item" });
+        // Without a colour of its own it is drawn in the theme's default, as
+        // the research view draws it.
+        el.createSpan({
+            cls: "highlight-color-dot highlight-swatch reading-highlighter-swatch",
+            attr: { "data-highlight": highlight.color ?? "plain" },
+        });
+        el.createSpan({ cls: "highlight-text", text: stripMarkdown(highlight.text) });
+        this.addMenu(el, "Highlight actions", (evt) => this.openHighlightActionsMenu(highlight, evt));
+        el.createSpan({ cls: "highlight-number", text: `${number}` });
+        this.onRowClick(
+            el,
+            `highlight ${highlight.id}`,
+            () => void this.jumpToHighlight(highlight),
+            () => void this.editNote(highlight, highlight.footnoteId, highlight.annotation)
+        );
+    }
 
-            // Actions menu (hidden until hover on desktop; always available on mobile).
-            // Available for both highlights and footnote annotations.
-            const openMenu = (e: MouseEvent) => {
-                if (type === "highlights") {
-                    this.openHighlightActionsMenu(item as Highlight, e);
-                } else {
-                    this.openFootnoteActionsMenu(item as NavFootnote, e);
-                }
-            };
+    /** A footnote: on its own, or as the annotation of the highlight above it. */
+    renderFootnote(parent: HTMLElement, footnote: NavFootnote, highlight: Highlight | null = null) {
+        const el = parent.createDiv({ cls: "highlight-navigator-item" });
+        if (highlight) el.addClass("highlight-navigator-note");
+        // Footnote indicator: show the number Obsidian renders in Reading View
+        // (sequential by first appearance), not the literal id — those differ
+        // for out-of-order names (e.g. Wikipedia imports). The source id is kept
+        // in a tooltip. Unreferenced definitions have no rendered number, so
+        // fall back to `[^id]`.
+        const label = footnote.displayNumber != null ? `${footnote.displayNumber}` : `[^${footnote.id}]`;
+        el.createSpan({ cls: "footnote-id", text: label, attr: { title: `[^${footnote.id}]` } });
+        el.createSpan({ cls: "highlight-text", text: stripMarkdown(footnote.text) });
+        this.addMenu(el, "Annotation actions", (evt) => this.openFootnoteActionsMenu(footnote, evt, highlight));
+        this.onRowClick(
+            el,
+            `footnote ${footnote.id} ${highlight?.id ?? ""}`,
+            // Below its highlight an annotation leads to the passage it is about;
+            // on its own, to the footnote at the bottom of the note.
+            () => void (highlight ? this.jumpToHighlight(highlight) : this.jumpToFootnote(footnote)),
+            () => void this.editNote(highlight, footnote.id, footnote.text)
+        );
+    }
 
-            const menuBtn = el.createEl("button", { cls: "highlight-item-menu" });
-            menuBtn.setAttribute("aria-label", type === "highlights" ? "Highlight actions" : "Annotation actions");
-            menuBtn.textContent = "⋯";
-            menuBtn.onclick = (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                openMenu(e);
-            };
+    renderFootnoteOrDraft(parent: HTMLElement, footnote: NavFootnote) {
+        if (this.isDraft(null, footnote.id)) this.renderDraft(parent);
+        else this.renderFootnote(parent, footnote);
+    }
 
-            // Trailing ordinal badge (highlights only). Footnotes already show
-            // their Reading-View number as the leading badge.
-            if (type === "highlights") {
-                const numberBadge = el.createSpan({ cls: "highlight-number" });
-                numberBadge.textContent = `${index + 1}`;
+    /** The ⋯ button, hidden until hover on desktop and always there on mobile. */
+    addMenu(el: HTMLElement, label: string, open: (evt: MouseEvent) => void) {
+        const openMenu = (evt: MouseEvent) => {
+            evt.preventDefault();
+            evt.stopPropagation();
+            open(evt);
+        };
+        const menuBtn = el.createEl("button", {
+            cls: "highlight-item-menu",
+            text: "⋯",
+            attr: { "aria-label": label },
+        });
+        menuBtn.onclick = openMenu;
+        el.oncontextmenu = openMenu;
+    }
+
+    /**
+     * Click a row to jump, double-click it to write its note. On a phone a jump
+     * closes the sidebar, so there a tap waits for a second one first.
+     */
+    onRowClick(el: HTMLElement, key: string, jump: () => void, edit: () => void) {
+        const onButton = (evt: MouseEvent) => (evt.target as Element).closest("button") !== null;
+        el.onclick = (evt) => {
+            evt.preventDefault();
+            evt.stopPropagation();
+            if (!Platform.isMobile) {
+                jump();
+                return;
             }
+            const pending = this.pendingTap;
+            if (pending) window.clearTimeout(pending.timer);
+            this.pendingTap = null;
+            if (pending?.key === key) {
+                edit();
+                return;
+            }
+            const timer = window.setTimeout(() => {
+                this.pendingTap = null;
+                jump();
+            }, DOUBLE_TAP_MS);
+            this.pendingTap = { key, timer };
+        };
+        el.ondblclick = (evt) => {
+            if (Platform.isMobile || onButton(evt)) return;
+            evt.preventDefault();
+            edit();
+        };
+    }
 
-            el.oncontextmenu = (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                openMenu(e);
-            };
+    isDraft(highlight: Highlight | null, footnoteId: string | null): boolean {
+        const draft = this.draft;
+        if (!draft || draft.file !== this.currentFile || draft.footnoteId !== footnoteId) return false;
+        if (!draft.highlight || !highlight) return draft.highlight === highlight;
+        return draft.highlight.id === highlight.id && draft.highlight.text === highlight.text;
+    }
 
-            // Click to jump. Highlights scroll to their body line; footnotes
-            // scroll to the footnote definition at the bottom (see jumpToFootnote).
-            el.onclick = (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                if (type === "footnotes") {
-                    void this.jumpToFootnote(item as NavFootnote);
-                } else {
-                    void this.jumpToHighlight(item as Highlight);
-                }
-            };
+    /** Write a note in the panel: a highlight's annotation, or a footnote. */
+    async editNote(highlight: Highlight | null, footnoteId: string | null, text: string) {
+        if (this.footnoteJump !== null) window.clearTimeout(this.footnoteJump);
+        this.footnoteJump = null;
+        const file = this.currentFile;
+        if (!file || (this.isDraft(highlight, footnoteId) && this.draftInput)) return;
+        if (!(await this.saveDraft())) return;
+        this.draft = { file, highlight, footnoteId, original: text, text };
+        this.renderContent();
+        const input = this.draftInput;
+        input?.focus();
+        input?.setSelectionRange(text.length, text.length);
+        input?.closest(".highlight-navigator-editor")?.scrollIntoView({ block: "nearest" });
+    }
+
+    renderDraft(parent: HTMLElement): HTMLElement | null {
+        const draft = this.draft;
+        if (!draft || this.draftInput) return null;
+        const editor = parent.createDiv({ cls: "highlight-navigator-editor" });
+        const input = editor.createEl("textarea", {
+            cls: "highlight-navigator-input",
+            attr: { placeholder: "Write a note...", "aria-label": "Annotation" },
+        });
+        this.draftInput = input;
+        input.value = draft.text;
+        input.addEventListener("input", () => {
+            draft.text = input.value;
+        });
+        growWithContent(input);
+        const save = () => void this.saveDraft();
+        submitOnEnter(input, save);
+        input.addEventListener("keydown", (evt) => {
+            if (evt.key !== "Escape" || evt.isComposing) return;
+            evt.preventDefault();
+            evt.stopPropagation();
+            this.discardDraft();
         });
 
-        list.appendChild(fragment);
+        const buttons = editor.createDiv({ cls: "highlight-navigator-editor-buttons" });
+        buttons.createEl("button", { text: "Cancel" }).onclick = () => this.discardDraft();
+        buttons.createEl("button", { text: "Save", cls: "mod-cta" }).onclick = save;
+        return editor;
+    }
+
+    /**
+     * If what the draft annotates is gone from the note, keep what was written
+     * in sight, above the list.
+     */
+    placeLostDraft(found: boolean) {
+        const draft = this.draft;
+        if (!draft || this.draftInput || found || draft.file !== this.currentFile) return;
+        const list = this.contentEl.querySelector<HTMLElement>(".split-top") ?? this.contentEl;
+        const editor = this.renderDraft(list);
+        if (editor) list.prepend(editor);
+    }
+
+    /**
+     * Follow what the draft annotates when an edit elsewhere moved it. False if
+     * the note no longer has it. It may still be hidden by the search.
+     */
+    followDraft(): boolean {
+        const draft = this.draft;
+        if (!draft || draft.file !== this.currentFile) return true;
+        if (!draft.highlight) return this.footnotes.some((footnote) => footnote.id === draft.footnoteId);
+        const now = locateHighlight({ highlights: this.highlights, footnotes: new Map() }, draft.highlight);
+        if (now) draft.highlight = now;
+        return now !== null;
+    }
+
+    discardDraft() {
+        this.draft = null;
+        this.renderContent();
+    }
+
+    /**
+     * Write the note being edited, if it changed. False when it could not be
+     * written; it then stays open, so nothing typed is lost.
+     */
+    async saveDraft(): Promise<boolean> {
+        const draft = this.draft;
+        if (!draft) return true;
+        this.draft = null;
+        if (draft.text.trim() === draft.original.trim()) {
+            this.renderContent();
+            return true;
+        }
+        let saved = false;
+        try {
+            saved = await this.plugin.saveAnnotation(draft.file, draft.highlight, draft.footnoteId, draft.text);
+        } catch (err) {
+            console.error("Reader Highlighter Tags: failed to save the annotation.", err);
+            this.plugin.notify("Failed to save the annotation.");
+        }
+        if (!saved && !this.draft) this.draft = draft;
+        await this.refresh(true);
+        return saved;
     }
 
     async copyItemText(item: NavItem) {
@@ -392,8 +611,7 @@ export class HighlightNavigatorView extends ItemView {
             this.plugin.notify("Nothing to copy.");
             return;
         }
-        const ok = await this.plugin.writeClipboardText(text);
-        this.plugin.notify(ok ? "Copied to clipboard." : "Failed to copy.");
+        await this.plugin.copyHighlightText(text);
     }
 
     openHighlightActionsMenu(item: Highlight, event: MouseEvent) {
@@ -407,14 +625,18 @@ export class HighlightNavigatorView extends ItemView {
                 .onClick(() => void this.copyItemText(item));
         });
 
+        if (this.plugin.settings.enableAnnotations || item.annotation) {
+            menu.addItem((mi: MenuItem) => {
+                mi.setTitle(item.annotation ? "Edit annotation" : "Add annotation")
+                    .setIcon("message-square")
+                    .onClick(() => void this.editNote(item, item.footnoteId, item.annotation));
+            });
+        }
+
         menu.addItem((mi: MenuItem) => {
             mi.setTitle("Edit…")
                 .setIcon("pencil")
-                .onClick(() => {
-                    new HighlightEditModal(this.plugin, currentFile, item.id, () => {
-                        void this.refresh(true);
-                    }).open();
-                });
+                .onClick(() => this.plugin.editHighlight(currentFile, item, () => void this.refresh(true)));
         });
 
         menu.addSeparator();
@@ -450,7 +672,7 @@ export class HighlightNavigatorView extends ItemView {
             await this.plugin.saveUndoState(currentFile);
             let found = false;
             const result = await this.app.vault.process(currentFile, (data) => {
-                const highlight = findHighlightById(parseHighlights(data), item.id);
+                const highlight = locateHighlight(parseHighlights(data), item);
                 if (!highlight) return data;
                 found = true;
                 return removeHighlightFromRaw(data, highlight);
@@ -468,7 +690,7 @@ export class HighlightNavigatorView extends ItemView {
         }
     }
 
-    openFootnoteActionsMenu(item: NavFootnote, event: MouseEvent) {
+    openFootnoteActionsMenu(item: NavFootnote, event: MouseEvent, highlight: Highlight | null = null) {
         const currentFile = this.currentFile;
         if (!currentFile) return;
 
@@ -477,6 +699,12 @@ export class HighlightNavigatorView extends ItemView {
             mi.setTitle("Copy")
                 .setIcon("copy")
                 .onClick(() => void this.copyItemText(item));
+        });
+
+        menu.addItem((mi: MenuItem) => {
+            mi.setTitle("Edit annotation")
+                .setIcon("message-square")
+                .onClick(() => void this.editNote(highlight, item.id, item.text));
         });
 
         menu.addSeparator();
@@ -561,7 +789,8 @@ export class HighlightNavigatorView extends ItemView {
         // Brings the highlight's section into view, so Reading view draws it.
         view.previewMode.applyScroll(highlight.line);
         this.collapseSidebarOnMobile();
-        const mark = await this.findRenderedHighlight(view, highlight);
+        const raw = view.file ? await this.app.vault.cachedRead(view.file) : "";
+        const mark = await this.findRenderedHighlight(view, highlight, raw);
         if (!mark) return;
         mark.scrollIntoView({ block: "center" });
         mark.removeClass("reading-highlighter-flash");
@@ -572,16 +801,19 @@ export class HighlightNavigatorView extends ItemView {
     }
 
     /**
-     * The rendered `<mark>` of a highlight, once Reading view has drawn it. The
-     * same words can be highlighted twice, so of the matching marks the one
-     * nearest where the note scrolled to is taken.
+     * The rendered `<mark>` of a highlight, once Reading view has drawn it. In a
+     * section whose lines are not known, the same words may be highlighted
+     * twice: of the matching marks the nearest to where the note scrolled to is
+     * taken.
      */
-    async findRenderedHighlight(view: MarkdownView, highlight: Highlight): Promise<HTMLElement | null> {
+    async findRenderedHighlight(view: MarkdownView, highlight: Highlight, raw = ""): Promise<HTMLElement | null> {
         const normalize = (text: string) => text.replace(/\s+/g, " ").trim();
-        const wanted = normalize(this.stripMarkdown(highlight.text));
+        const wanted = normalize(stripMarkdown(highlight.text));
         if (!wanted) return null;
         for (let attempt = 0; attempt < 10; attempt++) {
             const root = view.previewMode.containerEl;
+            const exact = raw ? markOfHighlight(root, highlight, raw) : null;
+            if (exact) return exact;
             const top = root.getBoundingClientRect().top;
             const candidates = Array.from(root.querySelectorAll<HTMLElement>("mark")).filter((mark) => {
                 const text = normalize(mark.textContent ?? "");
@@ -637,7 +869,8 @@ export class HighlightNavigatorView extends ItemView {
         // Reading View: surface the reference, then hand off to Obsidian's
         // native footnote scroll/flash via the rendered reference link.
         leaf.setEphemeralState({ line: item.refLine ?? item.line, focus: true });
-        window.setTimeout(() => {
+        this.footnoteJump = window.setTimeout(() => {
+            this.footnoteJump = null;
             const anchor = this.findFootnoteRefAnchor(view.contentEl, item);
             if (anchor) {
                 anchor.click();
@@ -777,6 +1010,7 @@ export class HighlightNavigatorView extends ItemView {
     }
 
     async onClose() {
-        // Cleanup if needed
+        if (this.pendingTap) window.clearTimeout(this.pendingTap.timer);
+        await this.saveDraft();
     }
 }

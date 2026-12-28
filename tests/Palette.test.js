@@ -10,7 +10,7 @@ function makeManager(colors, showOnlyAssignedColors) {
     const applied = [];
     const view = { getMode: () => "preview" };
     const plugin = {
-        app: { workspace: { getActiveViewOfType: () => view, on: () => {}, off: () => {} } },
+        app: { workspace: { getLeavesOfType: () => [], getActiveViewOfType: () => view, on: () => {}, off: () => {} } },
         settings: {
             enableColorPalette: true,
             showOnlyAssignedColors,

@@ -30,7 +30,7 @@ export async function setup(raw, html) {
         },
         metadataCache: { getFileCache: () => ({ embeds: [] }) },
         fileManager: { processFrontMatter: async () => {} },
-        workspace: { getActiveViewOfType: () => view, on: () => {}, off: () => {} },
+        workspace: { getLeavesOfType: () => [], getActiveViewOfType: () => view, on: () => {}, off: () => {} },
     };
     const plugin = new ReadingHighlighterPlugin(app, { id: "t", version: "0" });
     await plugin.loadSettings();

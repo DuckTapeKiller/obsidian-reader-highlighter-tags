@@ -13,6 +13,7 @@ import {
     normalizePath,
     setIcon,
     type SettingDefinitionItem,
+    type SettingGroupItem,
 } from "obsidian";
 import { FloatingManager, type SelectionSnapshot } from "./ui/FloatingManager";
 import { SelectionLogic } from "./core/SelectionLogic";
@@ -30,8 +31,15 @@ import {
     recolorHighlightsInRaw,
     removeAllHighlightsFromRaw,
     removeFootnoteFromRaw,
+    removeHighlightFromRaw,
     removeAllFootnotesFromRaw,
     parseFootnotes,
+    addFootnoteToRaw,
+    annotatedHighlightAt,
+    locateHighlight,
+    updateFootnoteInRaw,
+    updateHighlightAnnotationInRaw,
+    type Highlight,
     type RecolorSource,
 } from "./utils/highlights";
 import {
@@ -49,6 +57,9 @@ import { kindForTag, splitSourceBlocks, type BlockKind } from "./utils/sourceBlo
 import { emphasisPairs, highlightInLine } from "./utils/inlineMarkdown";
 import { BulkRecolorModal } from "./modals/BulkRecolorModal";
 import { confirmAction } from "./modals/ConfirmModal";
+import { HighlightEditModal } from "./modals/HighlightEditModal";
+import { HighlightTapHandler } from "./ui/HighlightTapHandler";
+import { rememberSection } from "./utils/renderedHighlights";
 
 /** A change the plugin made, kept so it can be undone. */
 export interface UndoEntry {
@@ -94,8 +105,12 @@ interface ReadingHighlighterSettings {
     /** The meanings versions up to 1.0.8 filled in themselves have been cleared. */
     builtInMeaningsCleared: boolean;
     quoteTemplate: string;
+    /** Clicking a highlight in Reading view offers to annotate, edit or remove it. */
+    enableHighlightMenu: boolean;
     enableAnnotations: boolean;
     showAnnotationButton: boolean;
+    /** The navigator's Both view lists each annotation under its highlight. */
+    annotationsUnderHighlights: boolean;
     enableReadingProgress: boolean;
     readingPositions: Record<string, number>;
     enableSmartTagSuggestions: boolean;
@@ -126,8 +141,10 @@ const DEFAULT_SETTINGS: ReadingHighlighterSettings = {
     semanticColors: HIGHLIGHT_COLORS.map((color) => ({ color, meaning: "" })),
     builtInMeaningsCleared: false,
     quoteTemplate: "> {{text}}\n>\n> — [[{{file}}]]",
+    enableHighlightMenu: true,
     enableAnnotations: true,
     showAnnotationButton: true,
+    annotationsUnderHighlights: true,
     enableReadingProgress: true,
     readingPositions: {},
     enableSmartTagSuggestions: true,
@@ -246,6 +263,7 @@ export default class ReadingHighlighterPlugin extends Plugin {
     settings: ReadingHighlighterSettings;
     floatingManager: FloatingManager;
     logic: SelectionLogic;
+    highlightTaps: HighlightTapHandler;
     /**
      * Changes the plugin can undo, oldest first. `after` is the note as the
      * change left it; undo refuses once the note no longer reads that way,
@@ -264,6 +282,17 @@ export default class ReadingHighlighterPlugin extends Plugin {
 
         this.floatingManager = new FloatingManager(this);
         this.logic = new SelectionLogic(this.app, () => this.settings.learnedNormRules);
+
+        this.highlightTaps = new HighlightTapHandler(this);
+
+        // Which lines a rendered section comes from, to tell which highlight
+        // was clicked.
+        this.registerMarkdownPostProcessor((el, ctx) => {
+            rememberSection(el, ctx);
+            this.highlightTaps.markTappable(el);
+        });
+        // Enabled with notes already open: draw them again to know them too.
+        if (this.app.workspace.layoutReady) this.rerenderReadingViews();
 
         this.registerView(HIGHLIGHT_NAVIGATOR_VIEW, (leaf) => new HighlightNavigatorView(leaf, this));
 
@@ -553,6 +582,7 @@ export default class ReadingHighlighterPlugin extends Plugin {
         this.registerDomEvent(doc, "selectionchange", () => {
             this.floatingManager.handleSelection();
         });
+        this.highlightTaps.register(doc);
         // Scroll does not bubble, so listen in the capture phase.
         this.registerDomEvent(doc, "scroll", (evt) => this.onReadingScroll(evt), { capture: true, passive: true });
     }
@@ -580,6 +610,22 @@ export default class ReadingHighlighterPlugin extends Plugin {
     async saveSettings() {
         await this.saveData(this.settings);
         this.floatingManager.refresh();
+        for (const leaf of this.app.workspace.getLeavesOfType(HIGHLIGHT_NAVIGATOR_VIEW)) {
+            if (leaf.view instanceof HighlightNavigatorView) leaf.view.settingsChanged();
+        }
+        for (const view of this.readingViews()) this.highlightTaps.markTappable(view.contentEl);
+    }
+
+    /** Every note open in Reading view, in any window. */
+    readingViews(): MarkdownView[] {
+        return this.app.workspace
+            .getLeavesOfType("markdown")
+            .map((leaf) => leaf.view)
+            .filter((view): view is MarkdownView => view instanceof MarkdownView && view.getMode() === "preview");
+    }
+
+    rerenderReadingViews() {
+        for (const view of this.readingViews()) view.previewMode.rerender(true);
     }
 
     getActiveReadingView(): MarkdownView | null {
@@ -840,7 +886,10 @@ export default class ReadingHighlighterPlugin extends Plugin {
             typeof message === "string"
                 ? createFragment((f) => f.createSpan({ cls: "reading-highlighter-notice", text: message }))
                 : message;
+        const row = content.querySelector(".reading-highlighter-notice");
         this.currentNotice = new Notice(content, duration);
+        // The box Obsidian drew around it, marked for the same stylesheet.
+        row?.closest(".notice")?.classList.add("reading-highlighter-notice-box");
         return this.currentNotice;
     }
 
@@ -1139,7 +1188,7 @@ export default class ReadingHighlighterPlugin extends Plugin {
                 if (i % 10 === 0) notice.setMessage(`Extracting text... Page ${i}/${pdf.numPages}`);
             }
 
-            const dummySnapshot = { text: fullText };
+            const dummySnapshot = { text: fullText, range: null };
             await this.savePdfHighlight(view, dummySnapshot, "action", "highlightSelection");
             notice.hide();
             this.notify(`Successfully extracted ${pdf.numPages} pages.`);
@@ -1237,9 +1286,20 @@ export default class ReadingHighlighterPlugin extends Plugin {
         }
 
         const targetFile = result.file;
-        await this.saveUndoState(targetFile);
+        const finish = () => {
+            this.restoreScroll(view, scrollPos);
+            this.selectionFor(view)?.removeAllRanges();
+        };
 
-        new AnnotationModal(this.app, async (comment) => {
+        // A highlight that has its annotation gets that one to edit. Adding
+        // again left it with two footnotes side by side.
+        const annotated = annotatedHighlightAt(await this.app.vault.read(targetFile), result.start, result.end);
+        if (annotated) {
+            this.editAnnotation(targetFile, annotated, finish);
+            return;
+        }
+
+        const add = async (comment: string) => {
             const newResult = await this.logic.locateSelection(
                 view.file,
                 view,
@@ -1254,34 +1314,84 @@ export default class ReadingHighlighterPlugin extends Plugin {
                 return;
             }
 
-            const currentRaw = await this.app.vault.read(targetFile);
-            await this.applyAnnotation(targetFile, currentRaw, newResult.start, newResult.end, comment);
-            this.restoreScroll(view, scrollPos);
-            this.selectionFor(view)?.removeAllRanges();
+            await this.saveUndoState(targetFile);
+            const written = await this.app.vault.process(targetFile, (data) =>
+                addFootnoteToRaw(data, newResult.end, comment)
+            );
+            await this.recordUndoResult(targetFile, written);
+            finish();
             this.noticeWithUndo("Annotation added.");
-        }).open();
+        };
+        new AnnotationModal(this.app, (comment) => this.runAction(add(comment))).open();
     }
 
-    async applyAnnotation(file: TFile, raw: string, start: number, end: number, comment: string) {
-        if (!raw) {
-            raw = await this.app.vault.read(file);
+    /** Ask for the annotation of a highlight, showing the one it has. */
+    editAnnotation(file: TFile, highlight: Highlight, onSaved: () => void = () => {}) {
+        const save = async (text: string) => {
+            if (await this.saveAnnotation(file, highlight, highlight.footnoteId, text)) onSaved();
+        };
+        new AnnotationModal(this.app, (text) => this.runAction(save(text)), highlight.annotation).open();
+    }
+
+    /**
+     * Write an annotation: a highlight's, or with no highlight the footnote
+     * `footnoteId`. Without a `footnoteId` the highlight gets a new one, and
+     * without text the annotation is removed. False when the highlight is no
+     * longer in the note, so nothing was written.
+     */
+    async saveAnnotation(
+        file: TFile,
+        highlight: Highlight | null,
+        footnoteId: string | null,
+        text: string
+    ): Promise<boolean> {
+        await this.saveUndoState(file);
+        let before = "";
+        let found = true;
+        const written = await this.app.vault.process(file, (data) => {
+            before = data;
+            if (!highlight) return footnoteId ? updateFootnoteInRaw(data, footnoteId, text) : data;
+            const current = locateHighlight(parseHighlights(data), highlight);
+            found = current !== null;
+            return updateHighlightAnnotationInRaw(data, current, text, footnoteId);
+        });
+        if (!found) {
+            this.notify("Highlight not found (it may have moved).");
+            return false;
         }
-        const footnotePattern = /\[\^(\d+)\]/g;
-        let maxNumber = 0;
-        let match: RegExpExecArray | null;
-        while ((match = footnotePattern.exec(raw)) !== null) {
-            const num = parseInt(match[1]);
-            if (num > maxNumber) maxNumber = num;
+        if (written === before) return true;
+        await this.recordUndoResult(file, written);
+        this.noticeWithUndo(
+            !text.trim() ? "Annotation removed." : footnoteId ? "Annotation saved." : "Annotation added."
+        );
+        return true;
+    }
+
+    /** Open the dialog that edits a highlight's colour, tags and annotation. */
+    editHighlight(file: TFile, highlight: Highlight, onApplied: () => void = () => {}) {
+        new HighlightEditModal(this, file, highlight, onApplied).open();
+    }
+
+    /** Delete one highlight, leaving its text in place. */
+    async removeHighlight(file: TFile, highlight: Highlight) {
+        await this.saveUndoState(file);
+        let found = false;
+        const written = await this.app.vault.process(file, (data) => {
+            const current = locateHighlight(parseHighlights(data), highlight);
+            found = current !== null;
+            return removeHighlightFromRaw(data, current);
+        });
+        if (!found) {
+            this.notify("Highlight not found (it may have moved).");
+            return;
         }
-        const footnoteNum = maxNumber + 1;
-        const beforeSelection = raw.substring(0, end);
-        const afterSelection = raw.substring(end);
-        const footnoteRef = `[^${footnoteNum}]`;
-        const footnoteDef = `\n\n[^${footnoteNum}]: ${comment}`;
-        let newContent = beforeSelection + footnoteRef + afterSelection;
-        newContent = newContent.trimEnd() + footnoteDef + "\n";
-        await this.app.vault.modify(file, newContent);
-        await this.recordUndoResult(file, newContent);
+        await this.recordUndoResult(file, written);
+        this.noticeWithUndo("Highlight removed.");
+    }
+
+    async copyHighlightText(text: string) {
+        const ok = await this.writeClipboardText(text.trim());
+        this.notify(ok ? "Copied to clipboard." : "Failed to copy.");
     }
 
     async removeHighlightSelection(view: MarkdownView, selectionSnapshot?: SelectionSnapshot | null) {
@@ -2214,6 +2324,11 @@ const HIGHLIGHT_COLOUR_DESC =
 const PALETTE_DESC =
     "Show Obsidian's six highlight colours in the toolbar. Highlight colours need Obsidian 1.14 or later; older versions show the colour emoji.";
 
+const HIGHLIGHT_MENU_DESC =
+    "In reading view, click or tap a highlight to annotate, edit, copy or remove it, without selecting it again.";
+const UNDER_HIGHLIGHTS_DESC =
+    "In the navigator's both view, list each annotation below the highlight it belongs to. Turn this off for two separate lists.";
+
 class ReadingHighlighterSettingTab extends PluginSettingTab {
     plugin: ReadingHighlighterPlugin;
     constructor(app: App, plugin: ReadingHighlighterPlugin) {
@@ -2239,7 +2354,7 @@ class ReadingHighlighterSettingTab extends PluginSettingTab {
      */
     getSettingDefinitions(): SettingDefinitionItem[] {
         const s = this.plugin.settings;
-        const colourMeanings: SettingDefinitionItem[] = s.semanticColors.map((item, index) => ({
+        const colourMeanings: SettingGroupItem[] = s.semanticColors.map((item, index) => ({
             name: COLOR_LABELS[item.color],
             aliases: item.meaning ? [item.meaning] : [],
             control: {
@@ -2286,6 +2401,11 @@ class ReadingHighlighterSettingTab extends PluginSettingTab {
                         desc: "Hide palette colours that have no meaning assigned below, so the toolbar shows only the ones you actually use. Turn this off to show all of them.",
                         visible: () => this.plugin.settings.enableColorPalette,
                         control: { type: "toggle", key: "showOnlyAssignedColors" },
+                    },
+                    {
+                        name: "Click a highlight for its menu",
+                        desc: HIGHLIGHT_MENU_DESC,
+                        control: { type: "toggle", key: "enableHighlightMenu" },
                     },
                 ],
             },
@@ -2340,6 +2460,11 @@ class ReadingHighlighterSettingTab extends PluginSettingTab {
                         name: "Show annotation button",
                         desc: "Show the annotation button in the toolbar.",
                         control: { type: "toggle", key: "showAnnotationButton" },
+                    },
+                    {
+                        name: "Show annotations under their highlights",
+                        desc: UNDER_HIGHLIGHTS_DESC,
+                        control: { type: "toggle", key: "annotationsUnderHighlights" },
                     },
                 ],
             },
@@ -2621,6 +2746,15 @@ class ReadingHighlighterSettingTab extends PluginSettingTab {
                 );
             });
         }
+        new Setting(containerEl)
+            .setName("Click a highlight for its menu")
+            .setDesc(HIGHLIGHT_MENU_DESC)
+            .addToggle((toggle) =>
+                toggle.setValue(this.plugin.settings.enableHighlightMenu).onChange(async (value) => {
+                    this.plugin.settings.enableHighlightMenu = value;
+                    await this.plugin.saveSettings();
+                })
+            );
         this.sectionHeading("Tags", "h3");
         new Setting(containerEl)
             .setName("Default tag prefix")
@@ -2680,6 +2814,15 @@ class ReadingHighlighterSettingTab extends PluginSettingTab {
             .addToggle((toggle) =>
                 toggle.setValue(this.plugin.settings.showAnnotationButton).onChange(async (value) => {
                     this.plugin.settings.showAnnotationButton = value;
+                    await this.plugin.saveSettings();
+                })
+            );
+        new Setting(containerEl)
+            .setName("Show annotations under their highlights")
+            .setDesc(UNDER_HIGHLIGHTS_DESC)
+            .addToggle((toggle) =>
+                toggle.setValue(this.plugin.settings.annotationsUnderHighlights).onChange(async (value) => {
+                    this.plugin.settings.annotationsUnderHighlights = value;
                     await this.plugin.saveSettings();
                 })
             );

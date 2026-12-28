@@ -124,6 +124,10 @@ The tag button highlights the selection and puts tags in front of it: `#simplici
 
 The annotate button attaches a comment to the selection. It is stored as a standard Markdown footnote: a numbered reference after the passage and the comment at the end of the note. Any Markdown app can read it, and you can review it in the navigator.
 
+To annotate something you have already highlighted, click or tap the highlight in reading view and choose **Add annotation**, or **Edit annotation** if it has one. The same menu edits the highlight's colour and tags, copies it or removes it. Clear an annotation's text to remove it. You can turn the menu off in the settings.
+
+An annotation can have several lines, paragraphs and lists. Enter saves it and Shift+Enter starts a new line; on a phone Enter starts a new line and the button saves.
+
 <p align="center">
   <img src="https://raw.githubusercontent.com/DuckTapeKiller/obsidian-reader-highlighter-tags/main/docs/images/annotation.webp" alt="The Add annotation dialog with a comment typed in." width="560">
 </p>
@@ -158,7 +162,11 @@ The navigator lists every highlight and footnote in the current note, in a sideb
 
 ![A note with four highlights beside the navigator, which lists them with their colour dots and numbers.](https://raw.githubusercontent.com/DuckTapeKiller/obsidian-reader-highlighter-tags/main/docs/images/navigator.webp)
 
-Switch between **Highlights**, **Footnotes** and **Both**. The **⋯** button on a highlight lets you copy it, edit it, remove it, or remove every highlight in the note. **Bulk** merges neighbouring highlights of the same colour, recolours the note, and converts old HTML highlights.
+Switch between **Highlights**, **Footnotes** and **Both**. **Both** lists each annotation under the highlight it belongs to, followed by the footnotes that belong to none. If you prefer two separate lists, turn off _Show annotations under their highlights_ in the settings; each list then takes the height its content needs.
+
+Double-click a highlight or an annotation, or double-tap it on a phone, to write in the panel itself. Enter saves and Escape cancels.
+
+The **⋯** button on a highlight lets you copy it, annotate it, edit it, remove it, or remove every highlight in the note. **Bulk** merges neighbouring highlights of the same colour, recolours the note, and converts old HTML highlights.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/DuckTapeKiller/obsidian-reader-highlighter-tags/main/docs/images/navigator-both.webp" alt="The navigator in Both mode, highlights above and two footnotes below." width="300">
@@ -259,11 +267,13 @@ Every action is a command, so you can give it a hotkey in **Settings → Hotkeys
 | Show colour palette                        | Off              | Shows the six colours in the toolbar                                                                |
 | Only show colours with a meaning           | On               | Hides colours you haven't named; with none named, the toolbar shows no colours                      |
 | Colour meanings                            | None             | A name for each colour, shown on hover and used as research filters; the empty fields show examples |
+| Click a highlight for its menu             | On               | Clicking a highlight in reading view offers to annotate, edit, copy or remove it                    |
 | Default tag prefix                         | None             | A tag added in front of every highlight                                                             |
 | Smart tag suggestions                      | On               | Suggests recent tags and tags from the note's folder and frontmatter                                |
 | Smart paragraph selection                  | Off              | Widens a selection to its whole paragraph, list item, heading or quote                              |
 | Quote format                               | `> {{text}}` …   | The template used by _Copy as quote_                                                                |
 | Enable annotations, Show annotation button | On               | Annotations and their toolbar button                                                                |
+| Show annotations under their highlights    | On               | In the navigator's _Both_ view; off gives two separate lists                                        |
 | Track reading progress                     | On               | Remembers your place in each note                                                                   |
 | Show tag, quote and remove buttons         | On               | Which buttons the toolbar shows                                                                     |
 | Haptic feedback                            | On               | A light vibration on success, on mobile                                                             |

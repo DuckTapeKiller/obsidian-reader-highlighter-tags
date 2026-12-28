@@ -310,6 +310,12 @@ body .reading-highlighter-float-container .reading-highlighter-btn .reading-high
     border-color: var(--interactive-accent);
 }
 
+/* === Note boxes === */
+/* As tall as what is written in them, between each box's own limits. */
+textarea.reading-highlighter-note-input {
+    height: var(--rht-input-height, auto);
+}
+
 /* === Annotation Modal === */
 .reading-highlighter-annotation-modal .annotation-description {
     color: var(--text-muted);
@@ -319,7 +325,8 @@ body .reading-highlighter-float-container .reading-highlighter-btn .reading-high
 
 .reading-highlighter-annotation-modal .annotation-textarea {
     width: 100%;
-    min-height: 120px;
+    min-height: 160px;
+    max-height: 50vh;
     padding: 12px;
     border-radius: var(--input-radius);
     resize: vertical;
@@ -412,9 +419,17 @@ body .reading-highlighter-highlight-edit-modal .highlight-edit-tags-input {
     box-sizing: border-box;
 }
 
+/* The annotation gets the dialog's whole width, below its label. */
+body .reading-highlighter-highlight-edit-modal .highlight-edit-annotation {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+}
+
 body .reading-highlighter-highlight-edit-modal .highlight-edit-annotation-input {
     width: 100%;
-    min-height: 88px;
+    min-height: 140px;
+    max-height: 40vh;
     border-radius: var(--input-radius);
     padding: 10px;
     box-sizing: border-box;
@@ -513,13 +528,21 @@ body .highlight-navigator-container .nav-search-input {
     flex-direction: column;
 }
 
+/* Two lists sharing the panel. Each is as tall as its content while both fit;
+   when they do not, a short one keeps its height and the long one gets the
+   rest, and two long ones get half each. */
 .highlight-navigator-content.split-view {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, max-content) minmax(0, max-content);
+    align-content: start;
+    min-height: 0;
     overflow: hidden;
     padding: 0;
 }
 
 .split-half {
-    flex: 1;
+    min-height: 0;
     display: flex;
     flex-direction: column;
     overflow-y: auto;
@@ -579,9 +602,10 @@ body .highlight-navigator-container .highlight-navigator-list {
 }
 
 .footnote-id {
-    margin-right: 5px;
     color: var(--text-muted);
     font-size: 0.85em;
+    /* The same height as a line of the text beside it. */
+    line-height: 1.48;
     font-weight: 600;
 }
 
@@ -591,6 +615,49 @@ body .highlight-navigator-container .highlight-navigator-list {
     line-height: 1.4;
     white-space: normal;
     word-break: break-word;
+}
+
+/* An annotation below its highlight, lined up with the highlight's text and
+   set off by a rule. */
+body .highlight-navigator-container .highlight-navigator-note {
+    margin-inline-start: 18px;
+    padding-block: 6px;
+    border-inline-start: 2px solid var(--background-modifier-border);
+    border-start-start-radius: 0;
+    border-end-start-radius: 0;
+}
+
+.highlight-navigator-note .highlight-text {
+    color: var(--text-muted);
+}
+
+.footnote-id + .highlight-text {
+    white-space: pre-line;
+}
+
+/* The note being written in the panel. */
+body .highlight-navigator-container .highlight-navigator-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 4px 12px 10px;
+}
+
+body .highlight-navigator-container .highlight-navigator-input {
+    width: 100%;
+    min-height: 96px;
+    max-height: 50vh;
+    padding: 10px;
+    box-sizing: border-box;
+    resize: vertical;
+    font-family: inherit;
+    line-height: 1.4;
+}
+
+body .highlight-navigator-container .highlight-navigator-editor-buttons {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
 }
 
 body .highlight-navigator-container .highlight-navigator-item .highlight-item-menu {
@@ -675,6 +742,11 @@ body .highlight-navigator-container .highlight-navigator-footer-buttons {
     100% {
         box-shadow: 0 0 0 2px transparent;
     }
+}
+
+/* A highlight that opens its menu when clicked. */
+.markdown-reading-view mark.reading-highlighter-tappable {
+    cursor: pointer;
 }
 
 .markdown-preview-view mark.reading-highlighter-flash {
@@ -1361,7 +1433,7 @@ body .reading-highlighter-float-container.is-pdf-view button.markdown-only-btn {
 
 /* The plugin's notices: one slim line in the theme's notice colours. Only
    their size changes; background, border and radius stay the theme's. */
-.notice:has(.reading-highlighter-notice) {
+.notice.reading-highlighter-notice-box {
     padding: var(--size-4-2) var(--size-4-3);
     font-size: var(--font-ui-small);
     line-height: var(--line-height-tight);
@@ -1404,7 +1476,7 @@ body .reading-highlighter-float-container.is-pdf-view button.markdown-only-btn {
 }
 
 /* On a phone, as wide as its text rather than a bar across the screen. */
-.is-phone .notice:has(.reading-highlighter-notice) {
+.is-phone .notice.reading-highlighter-notice-box {
     align-self: center;
     width: auto;
 }

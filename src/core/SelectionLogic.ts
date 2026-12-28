@@ -216,7 +216,7 @@ export class SelectionLogic {
         }
 
         const activeFile = view.file;
-        const opContext = { cache: /* @__PURE__ */ new Map(), visited: /* @__PURE__ */ new Set() };
+        const opContext = { cache: /* @__PURE__ */ new Map(), visited: /* @__PURE__ */ new Set<string>() };
         const virtual = await this.resolveVirtualContent(activeFile, 0, opContext);
         const fullRaw = virtual.text;
 

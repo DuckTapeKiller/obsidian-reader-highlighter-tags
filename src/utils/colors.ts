@@ -90,7 +90,7 @@ export interface HighlightMarkers {
  * of backslash escapes, and inside wikilinks, whose text Obsidian shows as it
  * is.
  */
-function codeAndEscapes(text: string): boolean[] {
+export function literalCharacters(text: string): boolean[] {
     const masked = new Array<boolean>(text.length).fill(false);
     for (const m of text.matchAll(/!?\[\[(?:[^\]\n]|\](?!\]))*\]\]/g)) {
         for (let k = m.index; k < m.index + m[0].length; k++) masked[k] = true;
@@ -132,7 +132,7 @@ function codeAndEscapes(text: string): boolean[] {
  * first closer after it.
  */
 export function highlightMarkerPairs(text: string): HighlightMarkers[] {
-    const masked = codeAndEscapes(text);
+    const masked = literalCharacters(text);
     const isMarker = (k: number) => text[k] === "=" && text[k + 1] === "=" && !masked[k] && !masked[k + 1];
     const pairs: HighlightMarkers[] = [];
     let i = 0;

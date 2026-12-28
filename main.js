@@ -44,7 +44,7 @@ function wrapHighlight(content, color) {
   const trail = content.slice(lead.length + inner.length);
   return `${lead}==${color ? COLOR_EMOJI[color] : ""}${inner}==${trail}`;
 }
-function codeAndEscapes(text) {
+function literalCharacters(text) {
   const masked = new Array(text.length).fill(false);
   for (const m of text.matchAll(/!?\[\[(?:[^\]\n]|\](?!\]))*\]\]/g)) {
     for (let k = m.index; k < m.index + m[0].length; k++) masked[k] = true;
@@ -76,7 +76,7 @@ function codeAndEscapes(text) {
   return masked;
 }
 function highlightMarkerPairs(text) {
-  const masked = codeAndEscapes(text);
+  const masked = literalCharacters(text);
   const isMarker = (k) => text[k] === "=" && text[k + 1] === "=" && !masked[k] && !masked[k + 1];
   const pairs = [];
   let i = 0;
@@ -210,9 +210,6 @@ var init_colors = __esm({
 });
 
 // src/utils/highlights.ts
-function escapeRegex(text) {
-  return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 function detectNewline(raw) {
   return raw.includes("\r\n") ? "\r\n" : "\n";
 }
@@ -262,42 +259,92 @@ function normalizeTagsText(tagsText) {
   const cleaned = tokens.map((token) => token.replace(/^#/, "")).filter(Boolean).map((token) => `#${token}`);
   return cleaned.join(" ");
 }
+function sourceLines(raw) {
+  const lines = [];
+  let start = 0;
+  for (const match of raw.matchAll(/\r?\n/g)) {
+    lines.push({ text: raw.slice(start, match.index), start, end: match.index });
+    start = match.index + match[0].length;
+  }
+  lines.push({ text: raw.slice(start), start, end: raw.length });
+  return lines;
+}
+function lastFootnoteLine(lines, first) {
+  let last = first;
+  for (let i = first + 1; i < lines.length; i++) {
+    const text = lines[i].text;
+    if (!text.trim()) continue;
+    const indented = FOOTNOTE_INDENT.test(text);
+    if (!indented && (i !== last + 1 || BLOCK_START.test(text))) break;
+    last = i;
+  }
+  return last;
+}
 function parseFootnotes(raw) {
-  var _a;
-  const newline = detectNewline(raw);
-  const lines = raw.split(/\r?\n/);
+  const lines = sourceLines(raw);
+  const inFence = fencedLines(lines.map((line) => line.text));
   const results = /* @__PURE__ */ new Map();
-  let offset = 0;
-  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
-    const line = lines[lineIdx];
-    const match = line.match(/^\[\^([^\]]+)\]:\s*(.*)$/);
-    if (match) {
-      results.set(match[1], {
-        id: match[1],
-        text: (_a = match[2]) != null ? _a : "",
-        line: lineIdx,
-        start: offset,
-        end: offset + line.length
-      });
-    }
-    offset += line.length + (lineIdx < lines.length - 1 ? newline.length : 0);
+  for (let i = 0; i < lines.length; i++) {
+    const match = inFence[i] ? null : lines[i].text.match(FOOTNOTE_DEFINITION);
+    if (!match) continue;
+    const last = lastFootnoteLine(lines, i);
+    const rest = lines.slice(i + 1, last + 1).map(({ text }) => FOOTNOTE_INDENT.test(text) ? text.replace(FOOTNOTE_INDENT, "") : text.trimStart());
+    results.set(match[1], {
+      id: match[1],
+      text: [match[2], ...rest].join("\n").trim(),
+      line: i,
+      start: lines[i].start,
+      end: lines[last].end
+    });
+    i = last;
   }
   return results;
 }
+function parseFootnoteRefs(raw) {
+  const lines = sourceLines(raw);
+  const inFence = fencedLines(lines.map((line) => line.text));
+  const refs = [];
+  lines.forEach(({ text, start }, line) => {
+    if (inFence[line] || !text.includes("[^")) return;
+    const literal = literalCharacters(text);
+    const definition = text.match(/^(?:[ \t]|>)*\[\^[^\]\s]+\]:/);
+    for (const match of text.matchAll(/\[\^([^\]\s]+)\]/g)) {
+      if (literal[match.index]) continue;
+      if (definition && match.index < definition[0].length) continue;
+      const from = start + match.index;
+      refs.push({ id: match[1], line, start: from, end: from + match[0].length });
+    }
+  });
+  return refs;
+}
+function withoutFootnoteRefs(text) {
+  const stripped = text.replace(/\[\^[^\]\s]+\]/g, "").trim();
+  return stripped || text.trim();
+}
+function refsOfHighlight(refs, innerStart, end) {
+  let reach = end;
+  return refs.filter((ref) => {
+    if (ref.start < innerStart || ref.start > reach) return false;
+    if (ref.start === reach) reach = ref.end;
+    return true;
+  });
+}
 function parseHighlights(raw) {
-  var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n;
-  const newline = detectNewline(raw);
+  var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n, _o, _p, _q;
   const footnotes = parseFootnotes(raw);
   const highlights = [];
-  const lines = raw.split(/\r?\n/);
-  let lineOffset = 0;
-  const inFence = fencedLines(lines);
+  const refsByLine = /* @__PURE__ */ new Map();
+  for (const ref of parseFootnoteRefs(raw)) {
+    const onLine = refsByLine.get(ref.line);
+    if (onLine) onLine.push(ref);
+    else refsByLine.set(ref.line, [ref]);
+  }
+  const lines = sourceLines(raw);
+  const inFence = fencedLines(lines.map((line) => line.text));
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
-    const line = lines[lineIdx];
-    if (inFence[lineIdx]) {
-      lineOffset += line.length + (lineIdx < lines.length - 1 ? newline.length : 0);
-      continue;
-    }
+    const { text: line, start: lineOffset } = lines[lineIdx];
+    const lineRefs = (_a = refsByLine.get(lineIdx)) != null ? _a : [];
+    if (inFence[lineIdx]) continue;
     const htmlPattern = /<mark\b[^>]*>(.*?)<\/mark>/gi;
     for (const pair of highlightMarkerPairs(line)) {
       const start = lineOffset + pair.open;
@@ -315,7 +362,7 @@ function parseHighlights(raw) {
       });
       highlights.push({
         id: "",
-        text: innerText.trim(),
+        text: withoutFootnoteRefs(innerText),
         line: lineIdx,
         type: "markdown",
         color: pair.color,
@@ -330,11 +377,13 @@ function parseHighlights(raw) {
         tagsText,
         tagsStart,
         tagsEnd,
-        footnoteId: (_a = footnote == null ? void 0 : footnote.id) != null ? _a : null,
-        footnoteStart: (_b = footnote == null ? void 0 : footnote.start) != null ? _b : null,
-        footnoteEnd: (_c = footnote == null ? void 0 : footnote.end) != null ? _c : null,
-        footnotePlacement: (_d = footnote == null ? void 0 : footnote.placement) != null ? _d : null,
-        annotation: (footnote == null ? void 0 : footnote.id) ? (_f = (_e = footnotes.get(footnote.id)) == null ? void 0 : _e.text) != null ? _f : "" : ""
+        footnoteId: (_b = footnote == null ? void 0 : footnote.id) != null ? _b : null,
+        footnoteStart: (_c = footnote == null ? void 0 : footnote.start) != null ? _c : null,
+        footnoteEnd: (_d = footnote == null ? void 0 : footnote.end) != null ? _d : null,
+        footnotePlacement: (_e = footnote == null ? void 0 : footnote.placement) != null ? _e : null,
+        annotation: (footnote == null ? void 0 : footnote.id) ? (_g = (_f = footnotes.get(footnote.id)) == null ? void 0 : _f.text) != null ? _g : "" : "",
+        footnoteRefs: refsOfHighlight(lineRefs, innerStart, end),
+        repeat: { index: 0, count: 1 }
       });
     }
     let match;
@@ -362,7 +411,7 @@ function parseHighlights(raw) {
       });
       highlights.push({
         id: "",
-        text: ((_g = match[1]) != null ? _g : "").trim(),
+        text: withoutFootnoteRefs((_h = match[1]) != null ? _h : ""),
         line: lineIdx,
         type: "html",
         color,
@@ -378,22 +427,28 @@ function parseHighlights(raw) {
         tagsText,
         tagsStart,
         tagsEnd,
-        footnoteId: (_h = footnote == null ? void 0 : footnote.id) != null ? _h : null,
-        footnoteStart: (_i = footnote == null ? void 0 : footnote.start) != null ? _i : null,
-        footnoteEnd: (_j = footnote == null ? void 0 : footnote.end) != null ? _j : null,
-        footnotePlacement: (_k = footnote == null ? void 0 : footnote.placement) != null ? _k : null,
-        annotation: (footnote == null ? void 0 : footnote.id) ? (_m = (_l = footnotes.get(footnote.id)) == null ? void 0 : _l.text) != null ? _m : "" : ""
+        footnoteId: (_i = footnote == null ? void 0 : footnote.id) != null ? _i : null,
+        footnoteStart: (_j = footnote == null ? void 0 : footnote.start) != null ? _j : null,
+        footnoteEnd: (_k = footnote == null ? void 0 : footnote.end) != null ? _k : null,
+        footnotePlacement: (_l = footnote == null ? void 0 : footnote.placement) != null ? _l : null,
+        annotation: (footnote == null ? void 0 : footnote.id) ? (_n = (_m = footnotes.get(footnote.id)) == null ? void 0 : _m.text) != null ? _n : "" : "",
+        footnoteRefs: refsOfHighlight(lineRefs, innerStart, end),
+        repeat: { index: 0, count: 1 }
       });
     }
-    lineOffset += line.length + (lineIdx < lines.length - 1 ? newline.length : 0);
   }
   highlights.sort((a, b) => a.start - b.start);
   const perLine = /* @__PURE__ */ new Map();
+  const repeats = /* @__PURE__ */ new Map();
   for (const highlight of highlights) {
-    const n = (_n = perLine.get(highlight.line)) != null ? _n : 0;
+    const index = (_o = repeats.get(highlight.text)) != null ? _o : 0;
+    highlight.repeat.index = index;
+    repeats.set(highlight.text, index + 1);
+    const n = (_p = perLine.get(highlight.line)) != null ? _p : 0;
     highlight.id = `${highlight.line}:${n}`;
     perLine.set(highlight.line, n + 1);
   }
+  for (const highlight of highlights) highlight.repeat.count = (_q = repeats.get(highlight.text)) != null ? _q : 1;
   return { highlights, footnotes };
 }
 function extractLeadingTagsRange(line, lineOffset, wrapperStartInLine) {
@@ -452,6 +507,13 @@ function detectFootnoteForHighlight({
 function findHighlightById(parsed, id) {
   return parsed.highlights.find((h) => h.id === id) || null;
 }
+function locateHighlight(parsed, known) {
+  var _a, _b;
+  const same = parsed.highlights.filter((h) => h.text === known.text);
+  if (same.length === known.repeat.count) return (_a = same[known.repeat.index]) != null ? _a : null;
+  const distance = (h) => Math.abs(h.line - known.line);
+  return (_b = same.find((h) => h.id === known.id)) != null ? _b : same.reduce((best, h) => best && distance(best) <= distance(h) ? best : h, null);
+}
 function removeHighlightFromRaw(raw, highlight) {
   if (!highlight) return raw;
   const before = raw.slice(0, highlight.openTagStart);
@@ -493,88 +555,77 @@ function nextNumericFootnoteId(raw) {
   }
   return String(maxNumber + 1);
 }
-function countFootnoteRefs(raw, footnoteId) {
-  const re = new RegExp(`\\[\\^${escapeRegex(footnoteId)}\\]`, "g");
-  const matches = raw.match(re);
-  return matches ? matches.length : 0;
+function footnoteDefinition(id, text, newline) {
+  const [first, ...rest] = text.trim().split(/\r?\n/);
+  return [`[^${id}]: ${first}`, ...rest.map((line) => line.trim() ? `    ${line}` : "")].join(newline);
 }
-function updateHighlightAnnotationInRaw(raw, highlight, newAnnotationText) {
+function removeDefinition(raw, def) {
+  var _a, _b;
+  const newline = detectNewline(raw);
+  let start = def.start;
+  let end = def.end;
+  const lineBreak = (_b = (_a = raw.slice(end).match(/^\r?\n/)) == null ? void 0 : _a[0]) != null ? _b : "";
+  end += lineBreak.length;
+  const rest = raw.slice(end);
+  if ((!rest || /^\r?\n/.test(rest)) && raw.slice(0, start).endsWith(newline + newline)) {
+    start -= newline.length;
+  }
+  return raw.slice(0, start) + rest;
+}
+function addFootnoteToRaw(raw, offset, text) {
+  const newline = detectNewline(raw);
+  const id = nextNumericFootnoteId(raw);
+  const withRef = `${raw.slice(0, offset)}[^${id}]${raw.slice(offset)}`;
+  return `${withRef.trimEnd()}${newline}${newline}${footnoteDefinition(id, text, newline)}${newline}`;
+}
+function updateFootnoteInRaw(raw, footnoteId, newText) {
+  const text = newText.trim();
+  if (!text) return removeFootnoteFromRaw(raw, footnoteId).raw;
+  const newline = detectNewline(raw);
+  const def = parseFootnotes(raw).get(footnoteId);
+  const definition = footnoteDefinition(footnoteId, text, newline);
+  if (!def) return `${raw.trimEnd()}${newline}${newline}${definition}${newline}`;
+  if (def.text === text) return raw;
+  return raw.slice(0, def.start) + definition + raw.slice(def.end);
+}
+function updateHighlightAnnotationInRaw(raw, highlight, newAnnotationText, footnoteId = ((_a) => (_a = highlight == null ? void 0 : highlight.footnoteId) != null ? _a : null)()) {
   if (!highlight) return raw;
   const annotation = String(newAnnotationText != null ? newAnnotationText : "").trim();
-  const newline = detectNewline(raw);
-  const parsed = parseFootnotes(raw);
-  const existingId = highlight.footnoteId;
-  const existingRefStart = highlight.footnoteStart;
-  const existingRefEnd = highlight.footnoteEnd;
-  if (!annotation) {
-    let updatedRaw2 = raw;
-    if (existingId && existingRefStart !== null && existingRefEnd !== null) {
-      updatedRaw2 = updatedRaw2.slice(0, existingRefStart) + updatedRaw2.slice(existingRefEnd);
-    }
-    if (existingId) {
-      const refCount = countFootnoteRefs(updatedRaw2, existingId);
-      if (refCount === 0) {
-        const def2 = parsed.get(existingId);
-        if (def2) {
-          let defStart = def2.start;
-          let defEnd = def2.end;
-          if (updatedRaw2.slice(defEnd, defEnd + newline.length) === newline) {
-            defEnd += newline.length;
-          }
-          if (defStart >= newline.length * 2 && updatedRaw2.slice(defStart - newline.length * 2, defStart) === newline + newline) {
-            defStart -= newline.length;
-          }
-          updatedRaw2 = updatedRaw2.slice(0, defStart) + updatedRaw2.slice(defEnd);
-        }
-      }
-    }
-    return updatedRaw2;
+  if (annotation) {
+    if (!footnoteId) return addFootnoteToRaw(raw, highlight.innerEnd, annotation);
+    return updateFootnoteInRaw(raw, footnoteId, annotation);
   }
-  let updatedRaw = raw;
-  let footnoteId = existingId;
-  void existingRefStart;
-  void existingRefEnd;
-  if (!footnoteId) {
-    footnoteId = nextNumericFootnoteId(updatedRaw);
-    const footnoteRef = `[^${footnoteId}]`;
-    const insertAt = highlight.innerEnd;
-    updatedRaw = updatedRaw.slice(0, insertAt) + footnoteRef + updatedRaw.slice(insertAt);
-  }
-  const def = parsed.get(footnoteId);
-  if (def) {
-    const newLine = `[^${footnoteId}]: ${annotation}`;
-    updatedRaw = updatedRaw.slice(0, def.start) + newLine + updatedRaw.slice(def.end);
-    return updatedRaw;
-  }
-  const defText = `${newline}${newline}[^${footnoteId}]: ${annotation}${newline}`;
-  updatedRaw = updatedRaw.trimEnd() + defText;
-  return updatedRaw;
+  if (!footnoteId) return raw;
+  const updated = applyDeletions(
+    raw,
+    highlight.footnoteRefs.filter((ref) => ref.id === footnoteId)
+  );
+  if (parseFootnoteRefs(updated).some((ref) => ref.id === footnoteId)) return updated;
+  const def = parseFootnotes(updated).get(footnoteId);
+  return def ? removeDefinition(updated, def) : updated;
+}
+function annotatedHighlightAt(raw, start, end) {
+  var _a;
+  const blank = (from, to) => !/[\p{L}\p{N}]/u.test(raw.slice(from, to));
+  return (_a = parseHighlights(raw).highlights.find((h) => {
+    var _a2;
+    if (!h.footnoteId) return false;
+    const contentEnd = h.footnotePlacement === "inside" ? h.footnoteStart : h.innerEnd;
+    const reach = Math.max(h.closeTagEnd, (_a2 = h.footnoteEnd) != null ? _a2 : 0);
+    return start >= h.openTagStart && end <= reach && start < contentEnd && blank(h.innerStart, start) && blank(end, contentEnd);
+  })) != null ? _a : null;
 }
 function removeFootnoteFromRaw(raw, footnoteId) {
-  let updated = String(raw != null ? raw : "");
+  const source = String(raw != null ? raw : "");
   const id = String(footnoteId != null ? footnoteId : "").trim();
-  if (!id) return { raw: updated, changed: false };
-  const newline = detectNewline(updated);
-  let changed = false;
-  const refRe = new RegExp(`\\[\\^${escapeRegex(id)}\\](?!:)`, "g");
-  if (refRe.test(updated)) {
-    updated = updated.replace(refRe, "");
-    changed = true;
-  }
+  if (!id) return { raw: source, changed: false };
+  let updated = applyDeletions(
+    source,
+    parseFootnoteRefs(source).filter((ref) => ref.id === id)
+  );
   const def = parseFootnotes(updated).get(id);
-  if (def) {
-    let defStart = def.start;
-    let defEnd = def.end;
-    if (updated.slice(defEnd, defEnd + newline.length) === newline) {
-      defEnd += newline.length;
-    }
-    if (defStart >= newline.length * 2 && updated.slice(defStart - newline.length * 2, defStart) === newline + newline) {
-      defStart -= newline.length;
-    }
-    updated = updated.slice(0, defStart) + updated.slice(defEnd);
-    changed = true;
-  }
-  return { raw: updated, changed };
+  if (def) updated = removeDefinition(updated, def);
+  return { raw: updated, changed: updated !== source };
 }
 function removeAllFootnotesFromRaw(raw) {
   let updated = String(raw != null ? raw : "");
@@ -676,9 +727,13 @@ function removeAllHighlightsFromRaw(raw) {
   ]);
   return { raw: applyDeletions(source, deletions), removedCount: highlights.length };
 }
+var FOOTNOTE_DEFINITION, FOOTNOTE_INDENT, BLOCK_START;
 var init_highlights = __esm({
   "src/utils/highlights.ts"() {
     init_colors();
+    FOOTNOTE_DEFINITION = /^ {0,3}\[\^([^\]\s]+)\]:[ \t]*(.*)$/;
+    FOOTNOTE_INDENT = /^(?: {4}|\t)/;
+    BLOCK_START = /^ {0,3}(?:#{1,6}(?:\s|$)|>|[-*+]\s|\d{1,9}[.)]\s|`{3,}|~{3,}|\[\^[^\]\s]+\]:|\||\$\$|%%|([-*_])[ \t]*(?:\1[ \t]*){2,}$)/;
   }
 });
 
@@ -775,7 +830,7 @@ function ensureBlockIdsForHighlightLines(raw, highlights) {
 }
 function exportPathFor(file, ext, suffix = "") {
   var _a, _b;
-  return (0, import_obsidian4.normalizePath)(`${(_b = (_a = file.parent) == null ? void 0 : _a.path) != null ? _b : ""}/${file.basename} - Highlights${suffix}.${ext}`);
+  return (0, import_obsidian5.normalizePath)(`${(_b = (_a = file.parent) == null ? void 0 : _a.path) != null ? _b : ""}/${file.basename} - Highlights${suffix}.${ext}`);
 }
 function freeExportPath(app, file, ext) {
   const path = exportPathFor(file, ext);
@@ -905,10 +960,10 @@ async function exportHighlightsToCSV(app, file) {
   await app.vault.create(exportPath, csv);
   return exportPath;
 }
-var import_obsidian4, BLOCK_ID_AT_END, BLOCK_ID_LINE, isTableLine;
+var import_obsidian5, BLOCK_ID_AT_END, BLOCK_ID_LINE, isTableLine;
 var init_export = __esm({
   "src/utils/export.ts"() {
-    import_obsidian4 = require("obsidian");
+    import_obsidian5 = require("obsidian");
     init_highlights();
     init_time();
     BLOCK_ID_AT_END = /\s(\^[a-zA-Z0-9-]+)$/;
@@ -1014,7 +1069,7 @@ __export(main_exports, {
   default: () => ReadingHighlighterPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian11 = require("obsidian");
+var import_obsidian13 = require("obsidian");
 
 // src/ui/FloatingManager.ts
 var import_obsidian = require("obsidian");
@@ -3055,49 +3110,71 @@ var TagSuggestModal = class extends import_obsidian2.Modal {
 };
 
 // src/modals/AnnotationModal.ts
+var import_obsidian4 = require("obsidian");
+
+// src/ui/noteInput.ts
 var import_obsidian3 = require("obsidian");
-var AnnotationModal = class extends import_obsidian3.Modal {
-  constructor(app, onSubmit) {
+function growWithContent(input) {
+  input.addClass("reading-highlighter-note-input");
+  const fit = () => {
+    input.setCssProps({ "--rht-input-height": "auto" });
+    const borders = input.offsetHeight - input.clientHeight;
+    input.setCssProps({ "--rht-input-height": `${input.scrollHeight + borders}px` });
+  };
+  input.addEventListener("input", fit);
+  fit();
+}
+function submitOnEnter(input, submit) {
+  input.addEventListener("keydown", (evt) => {
+    if (evt.key !== "Enter" || evt.isComposing) return;
+    const forced = evt.metaKey || evt.ctrlKey;
+    if (!forced && (evt.shiftKey || import_obsidian3.Platform.isMobile)) return;
+    evt.preventDefault();
+    submit();
+  });
+}
+
+// src/modals/AnnotationModal.ts
+var AnnotationModal = class extends import_obsidian4.Modal {
+  constructor(app, onSubmit, existing = "") {
     super(app);
     this.onSubmit = onSubmit;
-    this.comment = "";
+    this.original = existing;
+    this.comment = existing;
   }
   onOpen() {
     var _a, _b, _c;
     const { contentEl } = this;
+    const editing = this.original !== "";
     this.modalEl.addClass("reading-highlighter-annotation-modal");
     const modalContainer = (_c = this.containerEl) != null ? _c : (_b = (_a = this.modalEl) == null ? void 0 : _a.closest) == null ? void 0 : _b.call(_a, ".modal-container");
     if (modalContainer) {
       modalContainer.classList.add("reading-highlighter-modal-container");
     }
-    contentEl.createEl("h2", { text: "Add annotation" });
+    contentEl.createEl("h2", { text: editing ? "Edit annotation" : "Add annotation" });
     contentEl.createEl("p", {
-      text: "Your comment will be added as a footnote at the bottom of the document.",
+      text: editing ? "Stored as a footnote at the bottom of the document. Clear the text to remove it." : "Your comment will be added as a footnote at the bottom of the document.",
       cls: "annotation-description"
     });
-    const textArea = new import_obsidian3.TextAreaComponent(contentEl);
+    const textArea = new import_obsidian4.TextAreaComponent(contentEl);
     textArea.inputEl.addClass("annotation-textarea");
     textArea.setPlaceholder("Enter your annotation...");
+    textArea.setValue(this.comment);
     textArea.onChange((value) => {
       this.comment = value;
     });
+    growWithContent(textArea.inputEl);
+    submitOnEnter(textArea.inputEl, () => this.submit());
     window.setTimeout(() => textArea.inputEl.focus(), 50);
-    textArea.inputEl.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey) {
-        e.preventDefault();
-        this.submit();
-      }
-    });
     const footer = contentEl.createDiv({ cls: "modal-footer" });
     const cancelBtn = footer.createEl("button", { text: "Cancel" });
     cancelBtn.onclick = () => this.close();
-    const submitBtn = footer.createEl("button", { text: "Add annotation", cls: "mod-cta" });
+    const submitBtn = footer.createEl("button", { text: editing ? "Save" : "Add annotation", cls: "mod-cta" });
     submitBtn.onclick = () => this.submit();
   }
   submit() {
-    if (this.comment.trim()) {
-      void this.onSubmit(this.comment.trim());
-    }
+    const comment = this.comment.trim();
+    if (comment !== this.original.trim()) this.onSubmit(comment);
     this.close();
   }
   onClose() {
@@ -3111,146 +3188,74 @@ var import_obsidian7 = require("obsidian");
 init_export();
 init_highlights();
 
-// src/modals/HighlightEditModal.ts
-var import_obsidian5 = require("obsidian");
-init_highlights();
+// src/utils/renderedHighlights.ts
 init_colors();
-var HighlightEditModal = class extends import_obsidian5.Modal {
-  constructor(plugin, file, highlightId, onApplied = () => {
-  }) {
-    super(plugin.app);
-    this.plugin = plugin;
-    this.file = file;
-    this.highlightId = highlightId;
-    this.onApplied = onApplied;
-    this.state = {
-      color: null,
-      tags: "",
-      annotation: ""
-    };
+init_highlights();
+var sections = /* @__PURE__ */ new WeakMap();
+function rememberSection(el, ctx) {
+  sections.set(el, ctx);
+}
+function sectionOf(element) {
+  for (let node = element; node; node = node.parentElement) {
+    if (sections.has(node)) return node;
   }
-  async onOpen() {
-    const { contentEl, modalEl } = this;
-    contentEl.empty();
-    contentEl.addClass("reading-highlighter-highlight-edit-modal");
-    modalEl.addClass("reading-highlighter-highlight-edit-modal");
-    contentEl.createEl("h2", { text: "Edit highlight" });
-    let raw;
-    try {
-      raw = await this.app.vault.read(this.file);
-    } catch (err) {
-      console.error(err);
-      contentEl.createDiv({ cls: "highlight-edit-error", text: "Could not read file." });
-      return;
+  return null;
+}
+function sourcePathOf(element) {
+  var _a, _b;
+  const section = sectionOf(element);
+  return section ? (_b = (_a = sections.get(section)) == null ? void 0 : _a.sourcePath) != null ? _b : null : null;
+}
+function stripMarkdown(text) {
+  if (!text) return "";
+  return text.replace(/\[\[(?:(?:[^\]|]|\](?!\]))+\|)?((?:[^\]]|\](?!\]))+)\]\]/g, "$1").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/[*_~`]+/g, "");
+}
+function comparable(text) {
+  return text.normalize("NFC").replace(/[^\p{L}\p{N}]+/gu, "");
+}
+function comparableMark(mark) {
+  var _a;
+  const copy = mark.cloneNode(true);
+  copy.querySelectorAll("sup.footnote-ref, .footnote-backref").forEach((el) => el.remove());
+  return comparable((_a = copy.textContent) != null ? _a : "");
+}
+function comparableSource(highlight) {
+  const text = stripHighlightMarkers(highlight.text).replace(/<[^>]+>/g, "");
+  return comparable(stripMarkdown(text));
+}
+function highlightOfMark(mark, raw) {
+  var _a, _b, _c;
+  const { highlights } = parseHighlights(raw);
+  const key = comparableMark(mark);
+  const section = sectionOf(mark);
+  const info = section ? (_a = sections.get(section)) == null ? void 0 : _a.getSectionInfo(section) : null;
+  if (section && info) {
+    const inSection = highlights.filter((h) => h.line >= info.lineStart && h.line <= info.lineEnd);
+    const marks = Array.from(section.querySelectorAll("mark")).filter((m) => sectionOf(m) === section);
+    const same2 = inSection.filter((h) => comparableSource(h) === key);
+    const sameMarks = marks.filter((m) => comparableMark(m) === key);
+    if (key && same2.length && same2.length === sameMarks.length) return (_b = same2[sameMarks.indexOf(mark)]) != null ? _b : null;
+    if (marks.length === inSection.length) return (_c = inSection[marks.indexOf(mark)]) != null ? _c : null;
+    return same2.length === 1 ? same2[0] : null;
+  }
+  let candidates = highlights;
+  if (mark.closest(".footnotes")) {
+    const definitions = [...parseFootnotes(raw).values()];
+    candidates = highlights.filter((h) => definitions.some((d) => h.start >= d.start && h.end <= d.end));
+  }
+  const same = candidates.filter((h) => key && comparableSource(h) === key);
+  return same.length === 1 ? same[0] : null;
+}
+function markOfHighlight(root, highlight, raw) {
+  var _a;
+  const key = comparableSource(highlight);
+  return (_a = Array.from(root.querySelectorAll("mark")).find(
+    (mark) => {
+      var _a2;
+      return comparableMark(mark) === key && ((_a2 = highlightOfMark(mark, raw)) == null ? void 0 : _a2.id) === highlight.id;
     }
-    const parsed = parseHighlights(raw);
-    const highlight = findHighlightById(parsed, this.highlightId);
-    if (!highlight) {
-      contentEl.createDiv({ cls: "highlight-edit-error", text: "Highlight not found (it may have moved)." });
-      return;
-    }
-    this.state.color = highlight.color;
-    this.state.tags = highlight.tagsText || "";
-    this.state.annotation = highlight.annotation || "";
-    const preview = contentEl.createDiv({ cls: "highlight-edit-preview" });
-    preview.createDiv({ cls: "highlight-edit-preview-label", text: "Preview" });
-    preview.createDiv({ cls: "highlight-edit-preview-text", text: highlight.text || "" });
-    const meaningOf = (color) => {
-      var _a, _b, _c;
-      return (_c = (_b = (_a = this.plugin.settings.semanticColors.find((item) => item.color === color)) == null ? void 0 : _a.meaning) == null ? void 0 : _b.trim()) != null ? _c : "";
-    };
-    new import_obsidian5.Setting(contentEl).setName("Colour").setDesc(
-      highlight.type === "html" ? "This is an HTML highlight from an older version. Applying turns it into a native highlight." : "Written as an Obsidian highlight colour, e.g. ==\u{1F7E1}text==."
-    ).addDropdown((drop) => {
-      var _a;
-      drop.addOption("", "Theme default");
-      for (const color of HIGHLIGHT_COLORS) {
-        const meaning = meaningOf(color);
-        drop.addOption(color, meaning ? `${COLOR_LABELS[color]} \u2014 ${meaning}` : COLOR_LABELS[color]);
-      }
-      drop.setValue((_a = this.state.color) != null ? _a : "");
-      drop.onChange((value) => {
-        this.state.color = isHighlightColor(value) ? value : null;
-      });
-    });
-    const tagsSetting = new import_obsidian5.Setting(contentEl).setName("Tags").setDesc("Tags applied immediately before the highlight.");
-    this.tagsInput = tagsSetting.controlEl.createEl("input", {
-      type: "text",
-      cls: "highlight-edit-tags-input"
-    });
-    this.tagsInput.value = this.state.tags;
-    this.tagsInput.oninput = (e) => {
-      this.state.tags = e.target.value;
-    };
-    tagsSetting.addButton(
-      (btn) => btn.setButtonText("Pick").onClick(() => {
-        new TagSuggestModal(this.plugin, (tagText) => {
-          this.state.tags = tagText;
-          this.tagsInput.value = tagText;
-        }).open();
-      })
-    );
-    const annotationSetting = new import_obsidian5.Setting(contentEl).setName("Annotation").setDesc("Stored as a standard footnote definition in the note.");
-    this.annotationInput = annotationSetting.controlEl.createEl("textarea", {
-      cls: "highlight-edit-annotation-input"
-    });
-    this.annotationInput.rows = 3;
-    this.annotationInput.value = this.state.annotation;
-    this.annotationInput.oninput = (e) => {
-      this.state.annotation = e.target.value;
-    };
-    const footer = contentEl.createDiv({ cls: "modal-footer highlight-edit-footer" });
-    const cancelBtn = footer.createEl("button", { text: "Cancel" });
-    cancelBtn.onclick = () => this.close();
-    const removeBtn = footer.createEl("button", { text: "Remove highlight" });
-    removeBtn.onclick = () => void this.applyEdits({ remove: true });
-    const applyBtn = footer.createEl("button", { text: "Apply", cls: "mod-cta" });
-    applyBtn.onclick = () => void this.applyEdits({ remove: false });
-  }
-  async applyEdits({ remove }) {
-    try {
-      await this.plugin.saveUndoState(this.file);
-      const finalRaw = await this.app.vault.process(this.file, (data) => {
-        let raw = data;
-        const parsed = parseHighlights(raw);
-        const highlight = findHighlightById(parsed, this.highlightId);
-        if (!highlight) {
-          throw new Error("Highlight not found (it may have moved).");
-        }
-        if (remove) {
-          raw = removeHighlightFromRaw(raw, highlight);
-          return raw;
-        }
-        raw = updateHighlightTagsInRaw(raw, highlight, this.state.tags);
-        let updatedParsed = parseHighlights(raw);
-        let updatedHighlight = findHighlightById(updatedParsed, this.highlightId);
-        if (!updatedHighlight) {
-          throw new Error("Highlight not found after tag update.");
-        }
-        if (updatedHighlight.type === "html" || updatedHighlight.color !== this.state.color) {
-          raw = updateHighlightColorInRaw(raw, updatedHighlight, this.state.color);
-        }
-        updatedParsed = parseHighlights(raw);
-        updatedHighlight = findHighlightById(updatedParsed, this.highlightId);
-        if (!updatedHighlight) {
-          throw new Error("Highlight not found after style update.");
-        }
-        raw = updateHighlightAnnotationInRaw(raw, updatedHighlight, this.state.annotation);
-        return raw;
-      });
-      await this.plugin.recordUndoResult(this.file, finalRaw);
-      this.onApplied(finalRaw);
-      this.close();
-      this.plugin.noticeWithUndo(remove ? "Highlight removed." : "Highlight updated.");
-    } catch (err) {
-      console.error(err);
-      this.plugin.notify(err instanceof Error ? err.message : "Failed to update highlight.");
-    }
-  }
-  onClose() {
-    this.contentEl.empty();
-  }
-};
+  )) != null ? _a : null;
+}
 
 // src/modals/BulkRecolorModal.ts
 var import_obsidian6 = require("obsidian");
@@ -3309,9 +3314,17 @@ var BulkRecolorModal = class extends import_obsidian6.Modal {
 
 // src/views/HighlightNavigator.ts
 var HIGHLIGHT_NAVIGATOR_VIEW = "highlight-navigator";
+var DOUBLE_TAP_MS = 300;
 var HighlightNavigatorView = class extends import_obsidian7.ItemView {
   constructor(leaf, plugin) {
     super(leaf);
+    this.draft = null;
+    /** The text box of `draft`, while it is in the list. */
+    this.draftInput = null;
+    /** A tap on a phone waiting to see if it is a double tap. */
+    this.pendingTap = null;
+    /** Obsidian's jump to a footnote, waiting for its reference to be drawn. */
+    this.footnoteJump = null;
     this.plugin = plugin;
     this.highlights = [];
     this.footnotes = [];
@@ -3406,6 +3419,7 @@ var HighlightNavigatorView = class extends import_obsidian7.ItemView {
         return;
       }
       targetFile = view.file;
+      await this.saveDraft();
     }
     this.currentFile = targetFile;
     try {
@@ -3419,35 +3433,25 @@ var HighlightNavigatorView = class extends import_obsidian7.ItemView {
     }
   }
   getFootnotesFromContent(raw) {
-    const lines = raw.split("\n");
-    const definitions = [];
-    const definedIds = /* @__PURE__ */ new Set();
-    lines.forEach((line, lineIdx) => {
-      const match = line.match(/^\s*\[\^([^\]]+)\]:\s*(.+)$/);
-      if (match) {
-        definitions.push({ id: match[1], text: match[2].trim(), line: lineIdx });
-        definedIds.add(match[1]);
-      }
-    });
+    const definitions = parseFootnotes(raw);
     const displayNumberById = /* @__PURE__ */ new Map();
     const refLineById = /* @__PURE__ */ new Map();
-    let nextNumber = 1;
-    lines.forEach((line, lineIdx) => {
-      const refRe = /\[\^([^\]]+)\](?!:)/g;
-      let m;
-      while ((m = refRe.exec(line)) !== null) {
-        const id = m[1];
-        if (!definedIds.has(id)) continue;
-        if (!refLineById.has(id)) refLineById.set(id, lineIdx);
-        if (!displayNumberById.has(id)) displayNumberById.set(id, nextNumber++);
-      }
+    for (const { id, line } of parseFootnoteRefs(raw)) {
+      if (!definitions.has(id) || displayNumberById.has(id)) continue;
+      refLineById.set(id, line);
+      displayNumberById.set(id, displayNumberById.size + 1);
+    }
+    let footnotes = [...definitions.values()].filter((def) => def.text).map((def) => {
+      var _a, _b;
+      return {
+        id: def.id,
+        text: def.text,
+        line: def.line,
+        displayNumber: (_a = displayNumberById.get(def.id)) != null ? _a : null,
+        refLine: (_b = refLineById.get(def.id)) != null ? _b : def.line
+      };
     });
-    let footnotes = definitions.map((def) => ({
-      ...def,
-      displayNumber: displayNumberById.has(def.id) ? displayNumberById.get(def.id) : null,
-      refLine: refLineById.has(def.id) ? refLineById.get(def.id) : def.line
-    }));
-    const isGroupedNotesStyle = definedIds.has("0");
+    const isGroupedNotesStyle = definitions.has("0");
     if (isGroupedNotesStyle) {
       footnotes = footnotes.filter((f) => f.displayNumber != null);
     }
@@ -3463,24 +3467,92 @@ var HighlightNavigatorView = class extends import_obsidian7.ItemView {
     container.empty();
     container.createDiv({ cls: "highlight-navigator-empty", text: message });
   }
-  stripMarkdown(text) {
-    if (!text) return "";
-    return text.replace(/\[\[(?:(?:[^\]|]|\](?!\]))+\|)?((?:[^\]]|\](?!\]))+)\]\]/g, "$1").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/[*_~`]+/g, "");
+  /** The settings changed: the layout of the "Both" view is one of them. */
+  settingsChanged() {
+    if (this.currentFile) this.renderContent();
   }
   renderContent() {
-    this.contentEl.empty();
-    this.contentEl.removeClass("split-view");
+    const { contentEl } = this;
+    const input = this.draftInput;
+    const typing = (input == null ? void 0 : input.isConnected) && input.ownerDocument.activeElement === input;
+    const selection = typing ? [input.selectionStart, input.selectionEnd] : null;
+    this.draftInput = null;
+    const found = this.followDraft();
+    contentEl.empty();
+    contentEl.removeClass("split-view");
     if (this.viewMode === "highlights") {
-      this.renderList(this.contentEl, this.highlights, "highlights");
+      this.renderList(contentEl, this.highlights, "highlights");
     } else if (this.viewMode === "footnotes") {
-      this.renderList(this.contentEl, this.footnotes, "footnotes");
+      this.renderList(contentEl, this.footnotes, "footnotes");
+    } else if (this.viewMode === "split" && this.plugin.settings.annotationsUnderHighlights) {
+      this.renderInterleaved(contentEl);
     } else if (this.viewMode === "split") {
-      this.contentEl.addClass("split-view");
-      const topHalf = this.contentEl.createDiv({ cls: "split-half split-top" });
-      const bottomHalf = this.contentEl.createDiv({ cls: "split-half split-bottom" });
+      contentEl.addClass("split-view");
+      const topHalf = contentEl.createDiv({ cls: "split-half split-top" });
+      const bottomHalf = contentEl.createDiv({ cls: "split-half split-bottom" });
       this.renderList(topHalf, this.highlights, "highlights");
       this.renderList(bottomHalf, this.footnotes, "footnotes");
     }
+    this.placeLostDraft(found);
+    const drawn = this.currentDraftInput();
+    if (drawn && selection) {
+      drawn.focus({ preventScroll: true });
+      drawn.setSelectionRange(selection[0], selection[1]);
+    }
+  }
+  currentDraftInput() {
+    return this.draftInput;
+  }
+  /** The footnotes of a highlight, as the list shows them. */
+  notesOf(highlight) {
+    const ids = new Set(highlight.footnoteRefs.map((ref) => ref.id));
+    return this.footnotes.filter((footnote) => ids.has(footnote.id));
+  }
+  /**
+   * Both lists as one: each highlight with its annotations below it, then the
+   * footnotes that belong to no highlight.
+   */
+  renderInterleaved(container) {
+    const matches = (item) => !this.searchQuery || item.text.toLowerCase().includes(this.searchQuery);
+    const attached = new Set(this.highlights.flatMap((h) => h.footnoteRefs.map((ref) => ref.id)));
+    const others = this.footnotes.filter((footnote) => !attached.has(footnote.id));
+    const highlights = this.highlights.filter((h) => matches(h) || this.notesOf(h).some(matches));
+    const otherMatches = others.filter(matches);
+    if (!highlights.length && !otherMatches.length) {
+      this.showEmpty(
+        this.searchQuery ? `No matches for "${this.searchQuery}".` : "No highlights or footnotes found.",
+        container
+      );
+      return;
+    }
+    if (highlights.length) {
+      this.renderStats(container, highlights.length, this.highlights.length, "highlight");
+      const list = container.createDiv({ cls: "highlight-navigator-list" });
+      highlights.forEach((highlight, index) => {
+        var _a, _b;
+        const entry = list.createDiv({ cls: "highlight-navigator-entry" });
+        this.renderHighlight(entry, highlight, index + 1);
+        for (const footnote of this.notesOf(highlight)) {
+          if (this.isDraft(highlight, footnote.id)) this.renderDraft(entry);
+          else this.renderFootnote(entry, footnote, highlight);
+        }
+        if (this.isDraft(highlight, (_b = (_a = this.draft) == null ? void 0 : _a.footnoteId) != null ? _b : null)) this.renderDraft(entry);
+      });
+    }
+    if (otherMatches.length) {
+      this.renderStats(
+        container,
+        otherMatches.length,
+        others.length,
+        highlights.length ? "other footnote" : "footnote"
+      );
+      const list = container.createDiv({ cls: "highlight-navigator-list" });
+      otherMatches.forEach((footnote) => this.renderFootnoteOrDraft(list, footnote));
+    }
+  }
+  renderStats(container, shown, total, noun) {
+    const filtered = this.searchQuery && shown !== total ? ` (filtered from ${total})` : "";
+    container.createDiv({ cls: "highlight-navigator-stats" }).createSpan({ text: `${shown} ${noun}${shown === 1 ? "" : "s"}${filtered}` });
   }
   renderList(container, items, type) {
     const filteredItems = items.filter((item) => {
@@ -3495,73 +3567,208 @@ var HighlightNavigatorView = class extends import_obsidian7.ItemView {
       }
       return;
     }
-    const title = type === "highlights" ? "Highlights" : "Footnotes";
-    const stats = container.createDiv({ cls: "highlight-navigator-stats" });
-    let statsText = `${filteredItems.length} ${title.toLowerCase()}`;
-    if (this.searchQuery && filteredItems.length !== items.length) {
-      statsText += ` (filtered from ${items.length})`;
-    }
-    stats.createSpan({ text: statsText });
+    this.renderStats(
+      container,
+      filteredItems.length,
+      items.length,
+      type === "highlights" ? "highlight" : "footnote"
+    );
     const list = container.createDiv({ cls: "highlight-navigator-list" });
-    const fragment = createFragment();
     filteredItems.forEach((item, index) => {
-      const el = fragment.createDiv({ cls: "highlight-navigator-item" });
+      var _a;
       if (type === "highlights") {
         const highlight = item;
-        if (highlight.color) {
-          el.createSpan({
-            cls: "highlight-color-dot highlight-swatch reading-highlighter-swatch",
-            attr: { "data-highlight": highlight.color }
-          });
-        } else {
-          el.createSpan({
-            cls: "highlight-color-dot highlight-swatch reading-highlighter-swatch",
-            attr: { "data-highlight": "plain" }
-          });
-        }
+        this.renderHighlight(list, highlight, index + 1);
+        if (((_a = this.draft) == null ? void 0 : _a.highlight) && this.isDraft(highlight, this.draft.footnoteId)) this.renderDraft(list);
       } else {
-        const footnote = item;
-        const idSpan = el.createSpan({ cls: "footnote-id" });
-        idSpan.textContent = footnote.displayNumber != null ? `${footnote.displayNumber} ` : `[^${footnote.id}] `;
-        idSpan.setAttribute("title", `[^${footnote.id}]`);
+        this.renderFootnoteOrDraft(list, item);
       }
-      const textSpan = el.createSpan({ cls: "highlight-text" });
-      textSpan.textContent = this.stripMarkdown(item.text);
-      const openMenu = (e) => {
-        if (type === "highlights") {
-          this.openHighlightActionsMenu(item, e);
-        } else {
-          this.openFootnoteActionsMenu(item, e);
-        }
-      };
-      const menuBtn = el.createEl("button", { cls: "highlight-item-menu" });
-      menuBtn.setAttribute("aria-label", type === "highlights" ? "Highlight actions" : "Annotation actions");
-      menuBtn.textContent = "\u22EF";
-      menuBtn.onclick = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        openMenu(e);
-      };
-      if (type === "highlights") {
-        const numberBadge = el.createSpan({ cls: "highlight-number" });
-        numberBadge.textContent = `${index + 1}`;
-      }
-      el.oncontextmenu = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        openMenu(e);
-      };
-      el.onclick = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        if (type === "footnotes") {
-          void this.jumpToFootnote(item);
-        } else {
-          void this.jumpToHighlight(item);
-        }
-      };
     });
-    list.appendChild(fragment);
+  }
+  renderHighlight(parent, highlight, number) {
+    var _a;
+    const el = parent.createDiv({ cls: "highlight-navigator-item" });
+    el.createSpan({
+      cls: "highlight-color-dot highlight-swatch reading-highlighter-swatch",
+      attr: { "data-highlight": (_a = highlight.color) != null ? _a : "plain" }
+    });
+    el.createSpan({ cls: "highlight-text", text: stripMarkdown(highlight.text) });
+    this.addMenu(el, "Highlight actions", (evt) => this.openHighlightActionsMenu(highlight, evt));
+    el.createSpan({ cls: "highlight-number", text: `${number}` });
+    this.onRowClick(
+      el,
+      `highlight ${highlight.id}`,
+      () => void this.jumpToHighlight(highlight),
+      () => void this.editNote(highlight, highlight.footnoteId, highlight.annotation)
+    );
+  }
+  /** A footnote: on its own, or as the annotation of the highlight above it. */
+  renderFootnote(parent, footnote, highlight = null) {
+    var _a;
+    const el = parent.createDiv({ cls: "highlight-navigator-item" });
+    if (highlight) el.addClass("highlight-navigator-note");
+    const label = footnote.displayNumber != null ? `${footnote.displayNumber}` : `[^${footnote.id}]`;
+    el.createSpan({ cls: "footnote-id", text: label, attr: { title: `[^${footnote.id}]` } });
+    el.createSpan({ cls: "highlight-text", text: stripMarkdown(footnote.text) });
+    this.addMenu(el, "Annotation actions", (evt) => this.openFootnoteActionsMenu(footnote, evt, highlight));
+    this.onRowClick(
+      el,
+      `footnote ${footnote.id} ${(_a = highlight == null ? void 0 : highlight.id) != null ? _a : ""}`,
+      // Below its highlight an annotation leads to the passage it is about;
+      // on its own, to the footnote at the bottom of the note.
+      () => void (highlight ? this.jumpToHighlight(highlight) : this.jumpToFootnote(footnote)),
+      () => void this.editNote(highlight, footnote.id, footnote.text)
+    );
+  }
+  renderFootnoteOrDraft(parent, footnote) {
+    if (this.isDraft(null, footnote.id)) this.renderDraft(parent);
+    else this.renderFootnote(parent, footnote);
+  }
+  /** The ⋯ button, hidden until hover on desktop and always there on mobile. */
+  addMenu(el, label, open) {
+    const openMenu = (evt) => {
+      evt.preventDefault();
+      evt.stopPropagation();
+      open(evt);
+    };
+    const menuBtn = el.createEl("button", {
+      cls: "highlight-item-menu",
+      text: "\u22EF",
+      attr: { "aria-label": label }
+    });
+    menuBtn.onclick = openMenu;
+    el.oncontextmenu = openMenu;
+  }
+  /**
+   * Click a row to jump, double-click it to write its note. On a phone a jump
+   * closes the sidebar, so there a tap waits for a second one first.
+   */
+  onRowClick(el, key, jump, edit) {
+    const onButton = (evt) => evt.target.closest("button") !== null;
+    el.onclick = (evt) => {
+      evt.preventDefault();
+      evt.stopPropagation();
+      if (!import_obsidian7.Platform.isMobile) {
+        jump();
+        return;
+      }
+      const pending = this.pendingTap;
+      if (pending) window.clearTimeout(pending.timer);
+      this.pendingTap = null;
+      if ((pending == null ? void 0 : pending.key) === key) {
+        edit();
+        return;
+      }
+      const timer = window.setTimeout(() => {
+        this.pendingTap = null;
+        jump();
+      }, DOUBLE_TAP_MS);
+      this.pendingTap = { key, timer };
+    };
+    el.ondblclick = (evt) => {
+      if (import_obsidian7.Platform.isMobile || onButton(evt)) return;
+      evt.preventDefault();
+      edit();
+    };
+  }
+  isDraft(highlight, footnoteId) {
+    const draft = this.draft;
+    if (!draft || draft.file !== this.currentFile || draft.footnoteId !== footnoteId) return false;
+    if (!draft.highlight || !highlight) return draft.highlight === highlight;
+    return draft.highlight.id === highlight.id && draft.highlight.text === highlight.text;
+  }
+  /** Write a note in the panel: a highlight's annotation, or a footnote. */
+  async editNote(highlight, footnoteId, text) {
+    var _a;
+    if (this.footnoteJump !== null) window.clearTimeout(this.footnoteJump);
+    this.footnoteJump = null;
+    const file = this.currentFile;
+    if (!file || this.isDraft(highlight, footnoteId) && this.draftInput) return;
+    if (!await this.saveDraft()) return;
+    this.draft = { file, highlight, footnoteId, original: text, text };
+    this.renderContent();
+    const input = this.draftInput;
+    input == null ? void 0 : input.focus();
+    input == null ? void 0 : input.setSelectionRange(text.length, text.length);
+    (_a = input == null ? void 0 : input.closest(".highlight-navigator-editor")) == null ? void 0 : _a.scrollIntoView({ block: "nearest" });
+  }
+  renderDraft(parent) {
+    const draft = this.draft;
+    if (!draft || this.draftInput) return null;
+    const editor = parent.createDiv({ cls: "highlight-navigator-editor" });
+    const input = editor.createEl("textarea", {
+      cls: "highlight-navigator-input",
+      attr: { placeholder: "Write a note...", "aria-label": "Annotation" }
+    });
+    this.draftInput = input;
+    input.value = draft.text;
+    input.addEventListener("input", () => {
+      draft.text = input.value;
+    });
+    growWithContent(input);
+    const save = () => void this.saveDraft();
+    submitOnEnter(input, save);
+    input.addEventListener("keydown", (evt) => {
+      if (evt.key !== "Escape" || evt.isComposing) return;
+      evt.preventDefault();
+      evt.stopPropagation();
+      this.discardDraft();
+    });
+    const buttons = editor.createDiv({ cls: "highlight-navigator-editor-buttons" });
+    buttons.createEl("button", { text: "Cancel" }).onclick = () => this.discardDraft();
+    buttons.createEl("button", { text: "Save", cls: "mod-cta" }).onclick = save;
+    return editor;
+  }
+  /**
+   * If what the draft annotates is gone from the note, keep what was written
+   * in sight, above the list.
+   */
+  placeLostDraft(found) {
+    var _a;
+    const draft = this.draft;
+    if (!draft || this.draftInput || found || draft.file !== this.currentFile) return;
+    const list = (_a = this.contentEl.querySelector(".split-top")) != null ? _a : this.contentEl;
+    const editor = this.renderDraft(list);
+    if (editor) list.prepend(editor);
+  }
+  /**
+   * Follow what the draft annotates when an edit elsewhere moved it. False if
+   * the note no longer has it. It may still be hidden by the search.
+   */
+  followDraft() {
+    const draft = this.draft;
+    if (!draft || draft.file !== this.currentFile) return true;
+    if (!draft.highlight) return this.footnotes.some((footnote) => footnote.id === draft.footnoteId);
+    const now = locateHighlight({ highlights: this.highlights, footnotes: /* @__PURE__ */ new Map() }, draft.highlight);
+    if (now) draft.highlight = now;
+    return now !== null;
+  }
+  discardDraft() {
+    this.draft = null;
+    this.renderContent();
+  }
+  /**
+   * Write the note being edited, if it changed. False when it could not be
+   * written; it then stays open, so nothing typed is lost.
+   */
+  async saveDraft() {
+    const draft = this.draft;
+    if (!draft) return true;
+    this.draft = null;
+    if (draft.text.trim() === draft.original.trim()) {
+      this.renderContent();
+      return true;
+    }
+    let saved = false;
+    try {
+      saved = await this.plugin.saveAnnotation(draft.file, draft.highlight, draft.footnoteId, draft.text);
+    } catch (err) {
+      console.error("Reader Highlighter Tags: failed to save the annotation.", err);
+      this.plugin.notify("Failed to save the annotation.");
+    }
+    if (!saved && !this.draft) this.draft = draft;
+    await this.refresh(true);
+    return saved;
   }
   async copyItemText(item) {
     var _a;
@@ -3570,8 +3777,7 @@ var HighlightNavigatorView = class extends import_obsidian7.ItemView {
       this.plugin.notify("Nothing to copy.");
       return;
     }
-    const ok = await this.plugin.writeClipboardText(text);
-    this.plugin.notify(ok ? "Copied to clipboard." : "Failed to copy.");
+    await this.plugin.copyHighlightText(text);
   }
   openHighlightActionsMenu(item, event) {
     const currentFile = this.currentFile;
@@ -3580,12 +3786,13 @@ var HighlightNavigatorView = class extends import_obsidian7.ItemView {
     menu.addItem((mi) => {
       mi.setTitle("Copy").setIcon("copy").onClick(() => void this.copyItemText(item));
     });
-    menu.addItem((mi) => {
-      mi.setTitle("Edit\u2026").setIcon("pencil").onClick(() => {
-        new HighlightEditModal(this.plugin, currentFile, item.id, () => {
-          void this.refresh(true);
-        }).open();
+    if (this.plugin.settings.enableAnnotations || item.annotation) {
+      menu.addItem((mi) => {
+        mi.setTitle(item.annotation ? "Edit annotation" : "Add annotation").setIcon("message-square").onClick(() => void this.editNote(item, item.footnoteId, item.annotation));
       });
+    }
+    menu.addItem((mi) => {
+      mi.setTitle("Edit\u2026").setIcon("pencil").onClick(() => this.plugin.editHighlight(currentFile, item, () => void this.refresh(true)));
     });
     menu.addSeparator();
     menu.addItem((mi) => {
@@ -3611,7 +3818,7 @@ var HighlightNavigatorView = class extends import_obsidian7.ItemView {
       await this.plugin.saveUndoState(currentFile);
       let found = false;
       const result = await this.app.vault.process(currentFile, (data) => {
-        const highlight = findHighlightById(parseHighlights(data), item.id);
+        const highlight = locateHighlight(parseHighlights(data), item);
         if (!highlight) return data;
         found = true;
         return removeHighlightFromRaw(data, highlight);
@@ -3628,12 +3835,15 @@ var HighlightNavigatorView = class extends import_obsidian7.ItemView {
       this.plugin.notify("Failed to remove highlight.");
     }
   }
-  openFootnoteActionsMenu(item, event) {
+  openFootnoteActionsMenu(item, event, highlight = null) {
     const currentFile = this.currentFile;
     if (!currentFile) return;
     const menu = new import_obsidian7.Menu();
     menu.addItem((mi) => {
       mi.setTitle("Copy").setIcon("copy").onClick(() => void this.copyItemText(item));
+    });
+    menu.addItem((mi) => {
+      mi.setTitle("Edit annotation").setIcon("message-square").onClick(() => void this.editNote(highlight, item.id, item.text));
     });
     menu.addSeparator();
     menu.addItem((mi) => {
@@ -3693,7 +3903,8 @@ var HighlightNavigatorView = class extends import_obsidian7.ItemView {
     this.app.workspace.setActiveLeaf(leaf, { focus: true });
     view.previewMode.applyScroll(highlight.line);
     this.collapseSidebarOnMobile();
-    const mark = await this.findRenderedHighlight(view, highlight);
+    const raw = view.file ? await this.app.vault.cachedRead(view.file) : "";
+    const mark = await this.findRenderedHighlight(view, highlight, raw);
     if (!mark) return;
     mark.scrollIntoView({ block: "center" });
     mark.removeClass("reading-highlighter-flash");
@@ -3702,16 +3913,19 @@ var HighlightNavigatorView = class extends import_obsidian7.ItemView {
     window.setTimeout(() => mark.removeClass("reading-highlighter-flash"), 1600);
   }
   /**
-   * The rendered `<mark>` of a highlight, once Reading view has drawn it. The
-   * same words can be highlighted twice, so of the matching marks the one
-   * nearest where the note scrolled to is taken.
+   * The rendered `<mark>` of a highlight, once Reading view has drawn it. In a
+   * section whose lines are not known, the same words may be highlighted
+   * twice: of the matching marks the nearest to where the note scrolled to is
+   * taken.
    */
-  async findRenderedHighlight(view, highlight) {
+  async findRenderedHighlight(view, highlight, raw = "") {
     const normalize = (text) => text.replace(/\s+/g, " ").trim();
-    const wanted = normalize(this.stripMarkdown(highlight.text));
+    const wanted = normalize(stripMarkdown(highlight.text));
     if (!wanted) return null;
     for (let attempt = 0; attempt < 10; attempt++) {
       const root = view.previewMode.containerEl;
+      const exact = raw ? markOfHighlight(root, highlight, raw) : null;
+      if (exact) return exact;
       const top = root.getBoundingClientRect().top;
       const candidates = Array.from(root.querySelectorAll("mark")).filter((mark) => {
         var _a;
@@ -3760,7 +3974,8 @@ var HighlightNavigatorView = class extends import_obsidian7.ItemView {
       return;
     }
     leaf.setEphemeralState({ line: (_a = item.refLine) != null ? _a : item.line, focus: true });
-    window.setTimeout(() => {
+    this.footnoteJump = window.setTimeout(() => {
+      this.footnoteJump = null;
       const anchor = this.findFootnoteRefAnchor(view.contentEl, item);
       if (anchor) {
         anchor.click();
@@ -3872,6 +4087,8 @@ var HighlightNavigatorView = class extends import_obsidian7.ItemView {
     }
   }
   async onClose() {
+    if (this.pendingTap) window.clearTimeout(this.pendingTap.timer);
+    await this.saveDraft();
   }
 };
 
@@ -4994,6 +5211,250 @@ var ConfirmModal = class extends import_obsidian10.Modal {
   }
 };
 
+// src/modals/HighlightEditModal.ts
+var import_obsidian11 = require("obsidian");
+init_highlights();
+init_colors();
+var HighlightEditModal = class extends import_obsidian11.Modal {
+  constructor(plugin, file, highlight, onApplied = () => {
+  }) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.file = file;
+    this.highlight = highlight;
+    this.onApplied = onApplied;
+    this.state = {
+      color: null,
+      tags: "",
+      annotation: ""
+    };
+  }
+  async onOpen() {
+    const { contentEl, modalEl } = this;
+    contentEl.empty();
+    contentEl.addClass("reading-highlighter-highlight-edit-modal");
+    modalEl.addClass("reading-highlighter-highlight-edit-modal");
+    contentEl.createEl("h2", { text: "Edit highlight" });
+    let raw;
+    try {
+      raw = await this.app.vault.read(this.file);
+    } catch (err) {
+      console.error(err);
+      contentEl.createDiv({ cls: "highlight-edit-error", text: "Could not read file." });
+      return;
+    }
+    const parsed = parseHighlights(raw);
+    const highlight = locateHighlight(parsed, this.highlight);
+    if (!highlight) {
+      contentEl.createDiv({ cls: "highlight-edit-error", text: "Highlight not found (it may have moved)." });
+      return;
+    }
+    this.highlight = highlight;
+    this.state.color = highlight.color;
+    this.state.tags = highlight.tagsText || "";
+    this.state.annotation = highlight.annotation || "";
+    const preview = contentEl.createDiv({ cls: "highlight-edit-preview" });
+    preview.createDiv({ cls: "highlight-edit-preview-label", text: "Preview" });
+    preview.createDiv({ cls: "highlight-edit-preview-text", text: highlight.text || "" });
+    const meaningOf = (color) => {
+      var _a, _b, _c;
+      return (_c = (_b = (_a = this.plugin.settings.semanticColors.find((item) => item.color === color)) == null ? void 0 : _a.meaning) == null ? void 0 : _b.trim()) != null ? _c : "";
+    };
+    new import_obsidian11.Setting(contentEl).setName("Colour").setDesc(
+      highlight.type === "html" ? "This is an HTML highlight from an older version. Applying turns it into a native highlight." : "Written as an Obsidian highlight colour, e.g. ==\u{1F7E1}text==."
+    ).addDropdown((drop) => {
+      var _a;
+      drop.addOption("", "Theme default");
+      for (const color of HIGHLIGHT_COLORS) {
+        const meaning = meaningOf(color);
+        drop.addOption(color, meaning ? `${COLOR_LABELS[color]} \u2014 ${meaning}` : COLOR_LABELS[color]);
+      }
+      drop.setValue((_a = this.state.color) != null ? _a : "");
+      drop.onChange((value) => {
+        this.state.color = isHighlightColor(value) ? value : null;
+      });
+    });
+    const tagsSetting = new import_obsidian11.Setting(contentEl).setName("Tags").setDesc("Tags applied immediately before the highlight.");
+    this.tagsInput = tagsSetting.controlEl.createEl("input", {
+      type: "text",
+      cls: "highlight-edit-tags-input"
+    });
+    this.tagsInput.value = this.state.tags;
+    this.tagsInput.oninput = (e) => {
+      this.state.tags = e.target.value;
+    };
+    tagsSetting.addButton(
+      (btn) => btn.setButtonText("Pick").onClick(() => {
+        new TagSuggestModal(this.plugin, (tagText) => {
+          this.state.tags = tagText;
+          this.tagsInput.value = tagText;
+        }).open();
+      })
+    );
+    const annotationSetting = new import_obsidian11.Setting(contentEl).setName("Annotation").setDesc("Stored as a standard footnote definition in the note.").setClass("highlight-edit-annotation");
+    this.annotationInput = annotationSetting.controlEl.createEl("textarea", {
+      cls: "highlight-edit-annotation-input"
+    });
+    this.annotationInput.value = this.state.annotation;
+    growWithContent(this.annotationInput);
+    this.annotationInput.oninput = (e) => {
+      this.state.annotation = e.target.value;
+    };
+    const footer = contentEl.createDiv({ cls: "modal-footer highlight-edit-footer" });
+    const cancelBtn = footer.createEl("button", { text: "Cancel" });
+    cancelBtn.onclick = () => this.close();
+    const removeBtn = footer.createEl("button", { text: "Remove highlight" });
+    removeBtn.onclick = () => void this.applyEdits({ remove: true });
+    const applyBtn = footer.createEl("button", { text: "Apply", cls: "mod-cta" });
+    applyBtn.onclick = () => void this.applyEdits({ remove: false });
+  }
+  async applyEdits({ remove }) {
+    try {
+      await this.plugin.saveUndoState(this.file);
+      const finalRaw = await this.app.vault.process(this.file, (data) => {
+        let raw = data;
+        const parsed = parseHighlights(raw);
+        const highlight = locateHighlight(parsed, this.highlight);
+        if (!highlight) {
+          throw new Error("Highlight not found (it may have moved).");
+        }
+        if (remove) {
+          raw = removeHighlightFromRaw(raw, highlight);
+          return raw;
+        }
+        raw = updateHighlightTagsInRaw(raw, highlight, this.state.tags);
+        let updatedParsed = parseHighlights(raw);
+        let updatedHighlight = findHighlightById(updatedParsed, highlight.id);
+        if (!updatedHighlight) {
+          throw new Error("Highlight not found after tag update.");
+        }
+        if (updatedHighlight.type === "html" || updatedHighlight.color !== this.state.color) {
+          raw = updateHighlightColorInRaw(raw, updatedHighlight, this.state.color);
+        }
+        updatedParsed = parseHighlights(raw);
+        updatedHighlight = findHighlightById(updatedParsed, highlight.id);
+        if (!updatedHighlight) {
+          throw new Error("Highlight not found after style update.");
+        }
+        if (this.state.annotation.trim() === this.highlight.annotation) return raw;
+        return updateHighlightAnnotationInRaw(raw, updatedHighlight, this.state.annotation);
+      });
+      await this.plugin.recordUndoResult(this.file, finalRaw);
+      this.onApplied(finalRaw);
+      this.close();
+      this.plugin.noticeWithUndo(remove ? "Highlight removed." : "Highlight updated.");
+    } catch (err) {
+      console.error(err);
+      this.plugin.notify(err instanceof Error ? err.message : "Failed to update highlight.");
+    }
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+};
+
+// src/ui/HighlightTapHandler.ts
+var import_obsidian12 = require("obsidian");
+var TAPPABLE_CLASS = "reading-highlighter-tappable";
+var OWN_ACTION = "a, button, input, select, textarea, summary, audio, video";
+var DOUBLE_CLICK_MS = 250;
+var HighlightTapHandler = class {
+  constructor(plugin) {
+    /** Whether text was selected when the button went down: the click clears it. */
+    this.hadSelection = false;
+    this.pending = null;
+    this.plugin = plugin;
+    plugin.register(() => this.cancel());
+  }
+  register(doc) {
+    const selecting = () => {
+      var _a, _b;
+      return ((_b = (_a = doc.defaultView) == null ? void 0 : _a.getSelection()) == null ? void 0 : _b.isCollapsed) === false;
+    };
+    this.plugin.registerDomEvent(
+      doc,
+      "pointerdown",
+      () => {
+        this.hadSelection = selecting();
+        this.cancel();
+      },
+      { capture: true }
+    );
+    this.plugin.registerDomEvent(doc, "click", (evt) => {
+      if (this.hadSelection || selecting()) return;
+      const mark = this.markFor(evt);
+      if (!mark) return;
+      const position = { x: evt.clientX, y: evt.clientY };
+      const open = () => this.plugin.runAction(this.openMenu(mark, position));
+      if (import_obsidian12.Platform.isMobile) {
+        open();
+        return;
+      }
+      this.pending = window.setTimeout(() => {
+        this.pending = null;
+        if (!selecting()) open();
+      }, DOUBLE_CLICK_MS);
+    });
+  }
+  cancel() {
+    if (this.pending !== null) window.clearTimeout(this.pending);
+    this.pending = null;
+  }
+  /** Give the marks in `el` a pointer cursor, or take it away. */
+  markTappable(el) {
+    const on = this.plugin.settings.enableHighlightMenu;
+    el.querySelectorAll("mark").forEach((mark) => mark.toggleClass(TAPPABLE_CLASS, on));
+  }
+  /** The highlight a click is meant for, if any. */
+  markFor(evt) {
+    var _a;
+    if (!this.plugin.settings.enableHighlightMenu || evt.defaultPrevented || evt.button !== 0) return null;
+    if (evt.metaKey || evt.ctrlKey || evt.shiftKey || evt.altKey) return null;
+    const target = evt.target;
+    const mark = (_a = target == null ? void 0 : target.closest) == null ? void 0 : _a.call(target, "mark");
+    if (!mark) return null;
+    const own = target == null ? void 0 : target.closest(OWN_ACTION);
+    return own && mark.contains(own) ? null : mark;
+  }
+  viewHolding(mark) {
+    var _a;
+    return (_a = this.plugin.readingViews().find((view) => view.contentEl.contains(mark))) != null ? _a : null;
+  }
+  async openMenu(mark, position) {
+    const view = this.viewHolding(mark);
+    if (!(view == null ? void 0 : view.file)) return;
+    const { app } = this.plugin;
+    const path = sourcePathOf(mark);
+    const file = path ? app.vault.getAbstractFileByPath(path) : view.file;
+    if (!(file instanceof import_obsidian12.TFile)) return;
+    const highlight = highlightOfMark(mark, await app.vault.read(file));
+    if (!highlight) {
+      this.plugin.notify("Could not tell which highlight this is. Use the highlight navigator to edit it.");
+      return;
+    }
+    this.menuFor(file, highlight).showAtPosition(position, mark.ownerDocument);
+  }
+  menuFor(file, highlight) {
+    const menu = new import_obsidian12.Menu();
+    if (this.plugin.settings.enableAnnotations || highlight.annotation) {
+      menu.addItem(
+        (item) => item.setTitle(highlight.annotation ? "Edit annotation" : "Add annotation").setIcon("message-square").onClick(() => this.plugin.editAnnotation(file, highlight))
+      );
+    }
+    menu.addItem(
+      (item) => item.setTitle("Edit highlight\u2026").setIcon("pencil").onClick(() => this.plugin.editHighlight(file, highlight))
+    );
+    menu.addItem(
+      (item) => item.setTitle("Copy").setIcon("copy").onClick(() => void this.plugin.copyHighlightText(highlight.text))
+    );
+    menu.addSeparator();
+    menu.addItem(
+      (item) => item.setTitle("Remove highlight").setIcon("trash-2").onClick(() => this.plugin.runAction(this.plugin.removeHighlight(file, highlight)))
+    );
+    return menu;
+  }
+};
+
 // src/main.ts
 var MAX_UNDO_STEPS = 20;
 var UNDO_NOTICE_MS = 3e3;
@@ -5013,8 +5474,10 @@ var DEFAULT_SETTINGS = {
   semanticColors: HIGHLIGHT_COLORS.map((color) => ({ color, meaning: "" })),
   builtInMeaningsCleared: false,
   quoteTemplate: "> {{text}}\n>\n> \u2014 [[{{file}}]]",
+  enableHighlightMenu: true,
   enableAnnotations: true,
   showAnnotationButton: true,
+  annotationsUnderHighlights: true,
   enableReadingProgress: true,
   readingPositions: {},
   enableSmartTagSuggestions: true,
@@ -5066,7 +5529,7 @@ function toDisplayString(value) {
   const primitive = value;
   return String(primitive);
 }
-var ReadingHighlighterPlugin = class extends import_obsidian11.Plugin {
+var ReadingHighlighterPlugin = class extends import_obsidian13.Plugin {
   constructor() {
     super(...arguments);
     /**
@@ -5086,6 +5549,12 @@ var ReadingHighlighterPlugin = class extends import_obsidian11.Plugin {
     await this.loadSettings();
     this.floatingManager = new FloatingManager(this);
     this.logic = new SelectionLogic(this.app, () => this.settings.learnedNormRules);
+    this.highlightTaps = new HighlightTapHandler(this);
+    this.registerMarkdownPostProcessor((el, ctx) => {
+      rememberSection(el, ctx);
+      this.highlightTaps.markTappable(el);
+    });
+    if (this.app.workspace.layoutReady) this.rerenderReadingViews();
     this.registerView(HIGHLIGHT_NAVIGATOR_VIEW, (leaf) => new HighlightNavigatorView(leaf, this));
     this.registerView(RESEARCH_VIEW, (leaf) => new ResearchView(leaf, this));
     this.addSettingTab(new ReadingHighlighterSettingTab(this.app, this));
@@ -5102,7 +5571,7 @@ var ReadingHighlighterPlugin = class extends import_obsidian11.Plugin {
         this.flushReadingProgress();
       })
     );
-    if (import_obsidian11.Platform.isMobile) {
+    if (import_obsidian13.Platform.isMobile) {
       const btn = this.addRibbonIcon("highlighter", "Highlight selection", () => {
         const view = this.getActiveReadingView();
         if (view) this.runAction(this.highlightSelection(view));
@@ -5142,7 +5611,7 @@ var ReadingHighlighterPlugin = class extends import_obsidian11.Plugin {
       id: "extract-all-pdf-text",
       name: "Extract all text from current PDF",
       checkCallback: (checking) => {
-        const view = this.app.workspace.getActiveViewOfType(import_obsidian11.View);
+        const view = this.app.workspace.getActiveViewOfType(import_obsidian13.View);
         if (view && view.getViewType() === "pdf") {
           if (!checking) {
             void this.extractAllPdfText(view);
@@ -5221,7 +5690,7 @@ var ReadingHighlighterPlugin = class extends import_obsidian11.Plugin {
       id: "export-highlights-json",
       name: "Export highlights to JSON",
       checkCallback: (checking) => {
-        const view = this.app.workspace.getActiveViewOfType(import_obsidian11.MarkdownView);
+        const view = this.app.workspace.getActiveViewOfType(import_obsidian13.MarkdownView);
         if (!view || !view.file) return false;
         if (checking) return true;
         void this.exportHighlightsJSON(view);
@@ -5232,7 +5701,7 @@ var ReadingHighlighterPlugin = class extends import_obsidian11.Plugin {
       id: "export-highlights-csv",
       name: "Export highlights to CSV",
       checkCallback: (checking) => {
-        const view = this.app.workspace.getActiveViewOfType(import_obsidian11.MarkdownView);
+        const view = this.app.workspace.getActiveViewOfType(import_obsidian13.MarkdownView);
         if (!view || !view.file) return false;
         if (checking) return true;
         void this.exportHighlightsCSV(view);
@@ -5254,7 +5723,7 @@ var ReadingHighlighterPlugin = class extends import_obsidian11.Plugin {
       id: "remove-all-annotations",
       name: "Remove all annotations from note",
       checkCallback: (checking) => {
-        const view = this.app.workspace.getActiveViewOfType(import_obsidian11.MarkdownView);
+        const view = this.app.workspace.getActiveViewOfType(import_obsidian13.MarkdownView);
         if (!view || !view.file) return false;
         if (checking) return true;
         void this.removeAllAnnotations(view.file);
@@ -5265,7 +5734,7 @@ var ReadingHighlighterPlugin = class extends import_obsidian11.Plugin {
       id: "merge-adjacent-highlights",
       name: "Merge adjacent highlights in note",
       checkCallback: (checking) => {
-        const view = this.app.workspace.getActiveViewOfType(import_obsidian11.MarkdownView);
+        const view = this.app.workspace.getActiveViewOfType(import_obsidian13.MarkdownView);
         if (!view || !view.file) return false;
         if (checking) return true;
         void this.mergeAdjacentHighlightsInFile(view.file);
@@ -5276,7 +5745,7 @@ var ReadingHighlighterPlugin = class extends import_obsidian11.Plugin {
       id: "recolor-highlights",
       name: "Recolour highlights in note\u2026",
       checkCallback: (checking) => {
-        const view = this.app.workspace.getActiveViewOfType(import_obsidian11.MarkdownView);
+        const view = this.app.workspace.getActiveViewOfType(import_obsidian13.MarkdownView);
         if (!view || !view.file) return false;
         if (checking) return true;
         new BulkRecolorModal(this, view.file).open();
@@ -5287,7 +5756,7 @@ var ReadingHighlighterPlugin = class extends import_obsidian11.Plugin {
       id: "convert-html-highlights",
       name: "Convert HTML highlights to native highlights in note",
       checkCallback: (checking) => {
-        const view = this.app.workspace.getActiveViewOfType(import_obsidian11.MarkdownView);
+        const view = this.app.workspace.getActiveViewOfType(import_obsidian13.MarkdownView);
         if (!view || !view.file) return false;
         if (checking) return true;
         void this.convertHtmlHighlightsInFile(view.file);
@@ -5339,6 +5808,7 @@ var ReadingHighlighterPlugin = class extends import_obsidian11.Plugin {
     this.registerDomEvent(doc, "selectionchange", () => {
       this.floatingManager.handleSelection();
     });
+    this.highlightTaps.register(doc);
     this.registerDomEvent(doc, "scroll", (evt) => this.onReadingScroll(evt), { capture: true, passive: true });
   }
   async loadSettings() {
@@ -5358,9 +5828,20 @@ var ReadingHighlighterPlugin = class extends import_obsidian11.Plugin {
   async saveSettings() {
     await this.saveData(this.settings);
     this.floatingManager.refresh();
+    for (const leaf of this.app.workspace.getLeavesOfType(HIGHLIGHT_NAVIGATOR_VIEW)) {
+      if (leaf.view instanceof HighlightNavigatorView) leaf.view.settingsChanged();
+    }
+    for (const view of this.readingViews()) this.highlightTaps.markTappable(view.contentEl);
+  }
+  /** Every note open in Reading view, in any window. */
+  readingViews() {
+    return this.app.workspace.getLeavesOfType("markdown").map((leaf) => leaf.view).filter((view) => view instanceof import_obsidian13.MarkdownView && view.getMode() === "preview");
+  }
+  rerenderReadingViews() {
+    for (const view of this.readingViews()) view.previewMode.rerender(true);
   }
   getActiveReadingView() {
-    const view = this.app.workspace.getActiveViewOfType(import_obsidian11.MarkdownView);
+    const view = this.app.workspace.getActiveViewOfType(import_obsidian13.MarkdownView);
     return view && view.getMode() === "preview" ? view : null;
   }
   /**
@@ -5575,10 +6056,12 @@ var ReadingHighlighterPlugin = class extends import_obsidian11.Plugin {
    * its own change was undone could no longer do anything.
    */
   notify(message, duration) {
-    var _a;
+    var _a, _b;
     (_a = this.currentNotice) == null ? void 0 : _a.hide();
     const content = typeof message === "string" ? createFragment((f) => f.createSpan({ cls: "reading-highlighter-notice", text: message })) : message;
-    this.currentNotice = new import_obsidian11.Notice(content, duration);
+    const row = content.querySelector(".reading-highlighter-notice");
+    this.currentNotice = new import_obsidian13.Notice(content, duration);
+    (_b = row == null ? void 0 : row.closest(".notice")) == null ? void 0 : _b.classList.add("reading-highlighter-notice-box");
     return this.currentNotice;
   }
   /** A notice for a change just made, with a button that undoes it. */
@@ -5717,7 +6200,7 @@ var ReadingHighlighterPlugin = class extends import_obsidian11.Plugin {
     await this.applyMarkdownModification(targetFile, "", result.start, result.end, mode, payload);
     this.restoreScroll(view, scrollPos);
     sel == null ? void 0 : sel.removeAllRanges();
-    if (this.settings.enableHaptics && import_obsidian11.Platform.isMobile) {
+    if (this.settings.enableHaptics && import_obsidian13.Platform.isMobile) {
       (_a = navigator.vibrate) == null ? void 0 : _a.call(navigator, 10);
     }
     this.noticeWithUndo("Highlighted.");
@@ -5737,7 +6220,7 @@ var ReadingHighlighterPlugin = class extends import_obsidian11.Plugin {
     }
     snippet = this.sanitizePdfText(snippet);
     const pdfName = view.file.basename;
-    const companionFile = (0, import_obsidian11.normalizePath)(`${(_c = (_b = view.file.parent) == null ? void 0 : _b.path) != null ? _c : ""}/${pdfName} - Highlights.md`);
+    const companionFile = (0, import_obsidian13.normalizePath)(`${(_c = (_b = view.file.parent) == null ? void 0 : _b.path) != null ? _c : ""}/${pdfName} - Highlights.md`);
     const fileExists = this.app.vault.getAbstractFileByPath(companionFile);
     let highlightOutput = snippet.trim();
     if (mode === "color") {
@@ -5763,7 +6246,7 @@ var ReadingHighlighterPlugin = class extends import_obsidian11.Plugin {
 
 `;
     try {
-      if (fileExists instanceof import_obsidian11.TFile) {
+      if (fileExists instanceof import_obsidian13.TFile) {
         const fileContent = await this.app.vault.read(fileExists);
         await this.app.vault.modify(fileExists, fileContent + "\n" + appendString);
       } else {
@@ -5774,7 +6257,7 @@ ${appendString}`;
       }
       this.notify("Saved to " + pdfName + " - Highlights");
       (_d = this.selectionFor(view)) == null ? void 0 : _d.removeAllRanges();
-      if (this.settings.enableHaptics && import_obsidian11.Platform.isMobile) {
+      if (this.settings.enableHaptics && import_obsidian13.Platform.isMobile) {
         (_e = navigator.vibrate) == null ? void 0 : _e.call(navigator, 10);
       }
     } catch (e) {
@@ -5803,7 +6286,7 @@ ${appendString}`;
     }
     const notice = this.notify("Extracting all PDF text...", 0);
     try {
-      const pdfjs = await (0, import_obsidian11.loadPdfJs)();
+      const pdfjs = await (0, import_obsidian13.loadPdfJs)();
       const buffer = await this.app.vault.readBinary(view.file);
       const loadingTask = pdfjs.getDocument({ data: buffer });
       const pdf = await loadingTask.promise;
@@ -5825,7 +6308,7 @@ ${appendString}`;
         fullText += pageText + "\n\n";
         if (i % 10 === 0) notice.setMessage(`Extracting text... Page ${i}/${pdf.numPages}`);
       }
-      const dummySnapshot = { text: fullText };
+      const dummySnapshot = { text: fullText, range: null };
       await this.savePdfHighlight(view, dummySnapshot, "action", "highlightSelection");
       notice.hide();
       this.notify(`Successfully extracted ${pdf.numPages} pages.`);
@@ -5912,9 +6395,17 @@ ${appendString}`;
       return;
     }
     const targetFile = result.file;
-    await this.saveUndoState(targetFile);
-    new AnnotationModal(this.app, async (comment) => {
+    const finish = () => {
       var _a;
+      this.restoreScroll(view, scrollPos);
+      (_a = this.selectionFor(view)) == null ? void 0 : _a.removeAllRanges();
+    };
+    const annotated = annotatedHighlightAt(await this.app.vault.read(targetFile), result.start, result.end);
+    if (annotated) {
+      this.editAnnotation(targetFile, annotated, finish);
+      return;
+    }
+    const add = async (comment) => {
       const newResult = await this.logic.locateSelection(
         view.file,
         view,
@@ -5928,35 +6419,77 @@ ${appendString}`;
         this.notify("Selection lost - file may have changed.");
         return;
       }
-      const currentRaw = await this.app.vault.read(targetFile);
-      await this.applyAnnotation(targetFile, currentRaw, newResult.start, newResult.end, comment);
-      this.restoreScroll(view, scrollPos);
-      (_a = this.selectionFor(view)) == null ? void 0 : _a.removeAllRanges();
+      await this.saveUndoState(targetFile);
+      const written = await this.app.vault.process(
+        targetFile,
+        (data) => addFootnoteToRaw(data, newResult.end, comment)
+      );
+      await this.recordUndoResult(targetFile, written);
+      finish();
       this.noticeWithUndo("Annotation added.");
-    }).open();
+    };
+    new AnnotationModal(this.app, (comment) => this.runAction(add(comment))).open();
   }
-  async applyAnnotation(file, raw, start, end, comment) {
-    if (!raw) {
-      raw = await this.app.vault.read(file);
+  /** Ask for the annotation of a highlight, showing the one it has. */
+  editAnnotation(file, highlight, onSaved = () => {
+  }) {
+    const save = async (text) => {
+      if (await this.saveAnnotation(file, highlight, highlight.footnoteId, text)) onSaved();
+    };
+    new AnnotationModal(this.app, (text) => this.runAction(save(text)), highlight.annotation).open();
+  }
+  /**
+   * Write an annotation: a highlight's, or with no highlight the footnote
+   * `footnoteId`. Without a `footnoteId` the highlight gets a new one, and
+   * without text the annotation is removed. False when the highlight is no
+   * longer in the note, so nothing was written.
+   */
+  async saveAnnotation(file, highlight, footnoteId, text) {
+    await this.saveUndoState(file);
+    let before = "";
+    let found = true;
+    const written = await this.app.vault.process(file, (data) => {
+      before = data;
+      if (!highlight) return footnoteId ? updateFootnoteInRaw(data, footnoteId, text) : data;
+      const current = locateHighlight(parseHighlights(data), highlight);
+      found = current !== null;
+      return updateHighlightAnnotationInRaw(data, current, text, footnoteId);
+    });
+    if (!found) {
+      this.notify("Highlight not found (it may have moved).");
+      return false;
     }
-    const footnotePattern = /\[\^(\d+)\]/g;
-    let maxNumber = 0;
-    let match;
-    while ((match = footnotePattern.exec(raw)) !== null) {
-      const num = parseInt(match[1]);
-      if (num > maxNumber) maxNumber = num;
+    if (written === before) return true;
+    await this.recordUndoResult(file, written);
+    this.noticeWithUndo(
+      !text.trim() ? "Annotation removed." : footnoteId ? "Annotation saved." : "Annotation added."
+    );
+    return true;
+  }
+  /** Open the dialog that edits a highlight's colour, tags and annotation. */
+  editHighlight(file, highlight, onApplied = () => {
+  }) {
+    new HighlightEditModal(this, file, highlight, onApplied).open();
+  }
+  /** Delete one highlight, leaving its text in place. */
+  async removeHighlight(file, highlight) {
+    await this.saveUndoState(file);
+    let found = false;
+    const written = await this.app.vault.process(file, (data) => {
+      const current = locateHighlight(parseHighlights(data), highlight);
+      found = current !== null;
+      return removeHighlightFromRaw(data, current);
+    });
+    if (!found) {
+      this.notify("Highlight not found (it may have moved).");
+      return;
     }
-    const footnoteNum = maxNumber + 1;
-    const beforeSelection = raw.substring(0, end);
-    const afterSelection = raw.substring(end);
-    const footnoteRef = `[^${footnoteNum}]`;
-    const footnoteDef = `
-
-[^${footnoteNum}]: ${comment}`;
-    let newContent = beforeSelection + footnoteRef + afterSelection;
-    newContent = newContent.trimEnd() + footnoteDef + "\n";
-    await this.app.vault.modify(file, newContent);
-    await this.recordUndoResult(file, newContent);
+    await this.recordUndoResult(file, written);
+    this.noticeWithUndo("Highlight removed.");
+  }
+  async copyHighlightText(text) {
+    const ok = await this.writeClipboardText(text.trim());
+    this.notify(ok ? "Copied to clipboard." : "Failed to copy.");
   }
   async removeHighlightSelection(view, selectionSnapshot) {
     const sel = this.selectionFor(view);
@@ -6094,7 +6627,7 @@ ${appendString}`;
       const exportPath = await exportHighlightsToMD(this.app, view.file);
       this.notify(`Highlights exported to ${exportPath}`);
       const exportFile = this.app.vault.getAbstractFileByPath(exportPath);
-      if (exportFile instanceof import_obsidian11.TFile) {
+      if (exportFile instanceof import_obsidian13.TFile) {
         await this.app.workspace.getLeaf().openFile(exportFile);
       }
     } catch (err) {
@@ -6107,7 +6640,7 @@ ${appendString}`;
       const exportPath = await exportHighlightsToJSON(this.app, view.file);
       this.notify(`Highlights exported to ${exportPath}`);
       const exportFile = this.app.vault.getAbstractFileByPath(exportPath);
-      if (exportFile instanceof import_obsidian11.TFile) {
+      if (exportFile instanceof import_obsidian13.TFile) {
         await this.app.workspace.getLeaf().openFile(exportFile);
       }
     } catch (err) {
@@ -6120,7 +6653,7 @@ ${appendString}`;
       const exportPath = await exportHighlightsToCSV(this.app, view.file);
       this.notify(`Highlights exported to ${exportPath}`);
       const exportFile = this.app.vault.getAbstractFileByPath(exportPath);
-      if (exportFile instanceof import_obsidian11.TFile) {
+      if (exportFile instanceof import_obsidian13.TFile) {
         await this.app.workspace.getLeaf().openFile(exportFile);
       }
     } catch (err) {
@@ -6700,7 +7233,9 @@ var KOFI_URL = "https://ko-fi.com/ducktapekiller";
 var ISSUES_URL = "https://github.com/DuckTapeKiller/obsidian-reader-highlighter-tags/issues";
 var HIGHLIGHT_COLOUR_DESC = "Colour the highlight button writes, as an Obsidian highlight colour (==\u{1F7E1}text==). Extending a highlight keeps its colour.";
 var PALETTE_DESC = "Show Obsidian's six highlight colours in the toolbar. Highlight colours need Obsidian 1.14 or later; older versions show the colour emoji.";
-var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSettingTab {
+var HIGHLIGHT_MENU_DESC = "In reading view, click or tap a highlight to annotate, edit, copy or remove it, without selecting it again.";
+var UNDER_HIGHLIGHTS_DESC = "In the navigator's both view, list each annotation below the highlight it belongs to. Turn this off for two separate lists.";
+var ReadingHighlighterSettingTab = class extends import_obsidian13.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
@@ -6770,6 +7305,11 @@ var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSetting
             desc: "Hide palette colours that have no meaning assigned below, so the toolbar shows only the ones you actually use. Turn this off to show all of them.",
             visible: () => this.plugin.settings.enableColorPalette,
             control: { type: "toggle", key: "showOnlyAssignedColors" }
+          },
+          {
+            name: "Click a highlight for its menu",
+            desc: HIGHLIGHT_MENU_DESC,
+            control: { type: "toggle", key: "enableHighlightMenu" }
           }
         ]
       },
@@ -6824,6 +7364,11 @@ var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSetting
             name: "Show annotation button",
             desc: "Show the annotation button in the toolbar.",
             control: { type: "toggle", key: "showAnnotationButton" }
+          },
+          {
+            name: "Show annotations under their highlights",
+            desc: UNDER_HIGHLIGHTS_DESC,
+            control: { type: "toggle", key: "annotationsUnderHighlights" }
           }
         ]
       },
@@ -6840,7 +7385,7 @@ var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSetting
             name: "Clear reading positions",
             desc: `Currently tracking ${Object.keys(s.readingPositions).length} file(s).`,
             action: (el) => {
-              new import_obsidian11.Setting(el).addButton(
+              new import_obsidian13.Setting(el).addButton(
                 (button) => button.setButtonText("Clear all").onClick(async () => {
                   this.plugin.settings.readingPositions = {};
                   await this.plugin.saveSettings();
@@ -6902,7 +7447,7 @@ var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSetting
             name: `Rule ${index + 1}`,
             desc: `Ignore: "${rule.stripPattern}"`,
             action: (el) => {
-              new import_obsidian11.Setting(el).addButton((btn) => {
+              new import_obsidian13.Setting(el).addButton((btn) => {
                 btn.setButtonText("Delete").onClick(async () => {
                   this.plugin.settings.learnedNormRules.splice(index, 1);
                   await this.plugin.saveSettings();
@@ -6916,7 +7461,7 @@ var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSetting
           {
             name: "Clear all rules",
             action: (el) => {
-              new import_obsidian11.Setting(el).addButton((btn) => {
+              new import_obsidian13.Setting(el).addButton((btn) => {
                 btn.setButtonText("Clear all rules").onClick(async () => {
                   this.plugin.settings.learnedNormRules = [];
                   await this.plugin.saveSettings();
@@ -6960,7 +7505,7 @@ var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSetting
     settingEl.empty();
     settingEl.addClass("rht-support-row");
     const card = settingEl.createDiv({ cls: "rht-support" });
-    (0, import_obsidian11.setIcon)(card.createDiv({ cls: "rht-support-icon" }), "heart");
+    (0, import_obsidian13.setIcon)(card.createDiv({ cls: "rht-support-icon" }), "heart");
     card.createDiv({ cls: "rht-support-title", text: `Enjoying ${pluginName}?` });
     const about = card.createEl("p", {
       text: `${pluginName} is free and open source, made and maintained by DuckTapeKiller. If it is useful to you, you can support its development on `
@@ -6972,7 +7517,7 @@ var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSetting
       href: KOFI_URL,
       attr: { "aria-label": "Support DuckTapeKiller on Ko-fi" }
     });
-    (0, import_obsidian11.setIcon)(kofi.createSpan({ cls: "rht-support-button-icon" }), "coffee");
+    (0, import_obsidian13.setIcon)(kofi.createSpan({ cls: "rht-support-button-icon" }), "coffee");
     kofi.createSpan({ text: "Support on Ko-fi" });
   }
   renderIssuesLink(setting) {
@@ -7022,14 +7567,14 @@ var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSetting
     const { containerEl } = this;
     containerEl.empty();
     this.sectionHeading("Reader Highlighter Tags Settings", "h2");
-    new import_obsidian11.Setting(containerEl).setName("Toolbar position").setDesc("Choose where the floating toolbar should appear.").addDropdown(
+    new import_obsidian13.Setting(containerEl).setName("Toolbar position").setDesc("Choose where the floating toolbar should appear.").addDropdown(
       (dropdown) => dropdown.addOption("text", "Next to text").addOption("top", "Fixed at top center").addOption("bottom", "Fixed at bottom center").addOption("left", "Fixed left side").addOption("right", "Fixed right side (default)").setValue(this.plugin.settings.toolbarPosition).onChange(async (value) => {
         this.plugin.settings.toolbarPosition = value;
         await this.plugin.saveSettings();
       })
     );
     this.sectionHeading("Highlighting", "h3");
-    new import_obsidian11.Setting(containerEl).setName("Highlight colour").setDesc(HIGHLIGHT_COLOUR_DESC).addDropdown((dropdown) => {
+    new import_obsidian13.Setting(containerEl).setName("Highlight colour").setDesc(HIGHLIGHT_COLOUR_DESC).addDropdown((dropdown) => {
       dropdown.addOption("", "Theme default");
       for (const color of HIGHLIGHT_COLORS) dropdown.addOption(color, COLOR_LABELS[color]);
       dropdown.setValue(this.plugin.settings.defaultHighlightColor).onChange(async (value) => {
@@ -7037,7 +7582,7 @@ var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSetting
         await this.plugin.saveSettings();
       });
     });
-    new import_obsidian11.Setting(containerEl).setName("Show colour palette").setDesc(PALETTE_DESC).addToggle(
+    new import_obsidian13.Setting(containerEl).setName("Show colour palette").setDesc(PALETTE_DESC).addToggle(
       (toggle) => toggle.setValue(this.plugin.settings.enableColorPalette).onChange(async (value) => {
         this.plugin.settings.enableColorPalette = value;
         await this.plugin.saveSettings();
@@ -7045,7 +7590,7 @@ var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSetting
       })
     );
     if (this.plugin.settings.enableColorPalette) {
-      new import_obsidian11.Setting(containerEl).setName("Only show colours with a meaning").setDesc(
+      new import_obsidian13.Setting(containerEl).setName("Only show colours with a meaning").setDesc(
         "Hide palette colours that have no meaning assigned below, so the toolbar shows only the ones you actually use. Turn this off to show all of them."
       ).addToggle(
         (toggle) => toggle.setValue(this.plugin.settings.showOnlyAssignedColors).onChange(async (value) => {
@@ -7055,7 +7600,7 @@ var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSetting
       );
       this.sectionHeading("Semantic colour meanings", "h4");
       this.plugin.settings.semanticColors.forEach((item, index) => {
-        const setting = new import_obsidian11.Setting(containerEl).setName(COLOR_LABELS[item.color]);
+        const setting = new import_obsidian13.Setting(containerEl).setName(COLOR_LABELS[item.color]);
         setting.controlEl.createSpan({
           cls: "highlight-swatch reading-highlighter-swatch rht-color-swatch",
           attr: { "data-highlight": item.color }
@@ -7068,27 +7613,33 @@ var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSetting
         );
       });
     }
+    new import_obsidian13.Setting(containerEl).setName("Click a highlight for its menu").setDesc(HIGHLIGHT_MENU_DESC).addToggle(
+      (toggle) => toggle.setValue(this.plugin.settings.enableHighlightMenu).onChange(async (value) => {
+        this.plugin.settings.enableHighlightMenu = value;
+        await this.plugin.saveSettings();
+      })
+    );
     this.sectionHeading("Tags", "h3");
-    new import_obsidian11.Setting(containerEl).setName("Default tag prefix").setDesc("Automatically add this tag to every highlight (e.g., 'book').").addText(
+    new import_obsidian13.Setting(containerEl).setName("Default tag prefix").setDesc("Automatically add this tag to every highlight (e.g., 'book').").addText(
       (text) => text.setPlaceholder("Book").setValue(this.plugin.settings.defaultTagPrefix).onChange(async (value) => {
         this.plugin.settings.defaultTagPrefix = value.replace(/\s+/g, "_").replace(/^#/, "");
         await this.plugin.saveSettings();
       })
     );
-    new import_obsidian11.Setting(containerEl).setName("Smart tag suggestions").setDesc("Suggest tags based on recent usage, folder, and frontmatter.").addToggle(
+    new import_obsidian13.Setting(containerEl).setName("Smart tag suggestions").setDesc("Suggest tags based on recent usage, folder, and frontmatter.").addToggle(
       (toggle) => toggle.setValue(this.plugin.settings.enableSmartTagSuggestions).onChange(async (value) => {
         this.plugin.settings.enableSmartTagSuggestions = value;
         await this.plugin.saveSettings();
       })
     );
-    new import_obsidian11.Setting(containerEl).setName("Enable smart paragraph selection").setDesc("Snap selections inside a paragraph, list item, heading, or blockquote to the entire block.").addToggle(
+    new import_obsidian13.Setting(containerEl).setName("Enable smart paragraph selection").setDesc("Snap selections inside a paragraph, list item, heading, or blockquote to the entire block.").addToggle(
       (toggle) => toggle.setValue(this.plugin.settings.enableSmartParagraphSelection).onChange(async (value) => {
         this.plugin.settings.enableSmartParagraphSelection = value;
         await this.plugin.saveSettings();
       })
     );
     this.sectionHeading("Quote Template", "h3");
-    new import_obsidian11.Setting(containerEl).setName("Quote format").setDesc(
+    new import_obsidian13.Setting(containerEl).setName("Quote format").setDesc(
       "Template for copying text as quote. Variables: {{text}}, {{file}}, {{path}}, {{date}}, {{time}}, {{domain}}, {{author}}"
     ).addTextArea(
       (text) => text.setValue(this.plugin.settings.quoteTemplate).onChange(async (value) => {
@@ -7097,26 +7648,32 @@ var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSetting
       })
     );
     this.sectionHeading("Annotations", "h3");
-    new import_obsidian11.Setting(containerEl).setName("Enable annotations").setDesc("Add comments to selections as footnotes.").addToggle(
+    new import_obsidian13.Setting(containerEl).setName("Enable annotations").setDesc("Add comments to selections as footnotes.").addToggle(
       (toggle) => toggle.setValue(this.plugin.settings.enableAnnotations).onChange(async (value) => {
         this.plugin.settings.enableAnnotations = value;
         await this.plugin.saveSettings();
       })
     );
-    new import_obsidian11.Setting(containerEl).setName("Show annotation button").setDesc("Show the annotation button in the toolbar.").addToggle(
+    new import_obsidian13.Setting(containerEl).setName("Show annotation button").setDesc("Show the annotation button in the toolbar.").addToggle(
       (toggle) => toggle.setValue(this.plugin.settings.showAnnotationButton).onChange(async (value) => {
         this.plugin.settings.showAnnotationButton = value;
         await this.plugin.saveSettings();
       })
     );
+    new import_obsidian13.Setting(containerEl).setName("Show annotations under their highlights").setDesc(UNDER_HIGHLIGHTS_DESC).addToggle(
+      (toggle) => toggle.setValue(this.plugin.settings.annotationsUnderHighlights).onChange(async (value) => {
+        this.plugin.settings.annotationsUnderHighlights = value;
+        await this.plugin.saveSettings();
+      })
+    );
     this.sectionHeading("Reading Progress", "h3");
-    new import_obsidian11.Setting(containerEl).setName("Track reading progress").setDesc("Remember scroll position when leaving a file.").addToggle(
+    new import_obsidian13.Setting(containerEl).setName("Track reading progress").setDesc("Remember scroll position when leaving a file.").addToggle(
       (toggle) => toggle.setValue(this.plugin.settings.enableReadingProgress).onChange(async (value) => {
         this.plugin.settings.enableReadingProgress = value;
         await this.plugin.saveSettings();
       })
     );
-    new import_obsidian11.Setting(containerEl).setName("Clear reading positions").setDesc(`Currently tracking ${Object.keys(this.plugin.settings.readingPositions).length} file(s).`).addButton(
+    new import_obsidian13.Setting(containerEl).setName("Clear reading positions").setDesc(`Currently tracking ${Object.keys(this.plugin.settings.readingPositions).length} file(s).`).addButton(
       (button) => button.setButtonText("Clear all").onClick(async () => {
         this.plugin.settings.readingPositions = {};
         await this.plugin.saveSettings();
@@ -7125,32 +7682,32 @@ var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSetting
       })
     );
     this.sectionHeading("Toolbar Buttons", "h3");
-    new import_obsidian11.Setting(containerEl).setName("Show tag button").addToggle(
+    new import_obsidian13.Setting(containerEl).setName("Show tag button").addToggle(
       (toggle) => toggle.setValue(this.plugin.settings.showTagButton).onChange(async (value) => {
         this.plugin.settings.showTagButton = value;
         await this.plugin.saveSettings();
       })
     );
-    new import_obsidian11.Setting(containerEl).setName("Show quote button").addToggle(
+    new import_obsidian13.Setting(containerEl).setName("Show quote button").addToggle(
       (toggle) => toggle.setValue(this.plugin.settings.showQuoteButton).onChange(async (value) => {
         this.plugin.settings.showQuoteButton = value;
         await this.plugin.saveSettings();
       })
     );
-    new import_obsidian11.Setting(containerEl).setName("Show remove button").addToggle(
+    new import_obsidian13.Setting(containerEl).setName("Show remove button").addToggle(
       (toggle) => toggle.setValue(this.plugin.settings.showRemoveButton).onChange(async (value) => {
         this.plugin.settings.showRemoveButton = value;
         await this.plugin.saveSettings();
       })
     );
     this.sectionHeading("Mobile & UX", "h3");
-    new import_obsidian11.Setting(containerEl).setName("Haptic feedback").setDesc("Vibrate slightly on success (mobile only).").addToggle(
+    new import_obsidian13.Setting(containerEl).setName("Haptic feedback").setDesc("Vibrate slightly on success (mobile only).").addToggle(
       (toggle) => toggle.setValue(this.plugin.settings.enableHaptics).onChange(async (value) => {
         this.plugin.settings.enableHaptics = value;
         await this.plugin.saveSettings();
       })
     );
-    new import_obsidian11.Setting(containerEl).setName("Show button tooltips").setDesc("Show tooltips when hovering over toolbar buttons.").addToggle(
+    new import_obsidian13.Setting(containerEl).setName("Show button tooltips").setDesc("Show tooltips when hovering over toolbar buttons.").addToggle(
       (toggle) => toggle.setValue(this.plugin.settings.showTooltips).onChange(async (value) => {
         this.plugin.settings.showTooltips = value;
         await this.plugin.saveSettings();
@@ -7158,7 +7715,7 @@ var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSetting
     );
     this.sectionHeading("Frontmatter Integration", "h3");
     let tagSetting;
-    new import_obsidian11.Setting(containerEl).setName("Auto-tag highlight in frontmatter").setDesc("Automatically inject a specific tag into the note's frontmatter whenever you highlight text.").addToggle(
+    new import_obsidian13.Setting(containerEl).setName("Auto-tag highlight in frontmatter").setDesc("Automatically inject a specific tag into the note's frontmatter whenever you highlight text.").addToggle(
       (toggle) => toggle.setValue(this.plugin.settings.enableFrontmatterTag).onChange(async (value) => {
         this.plugin.settings.enableFrontmatterTag = value;
         await this.plugin.saveSettings();
@@ -7167,7 +7724,7 @@ var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSetting
         }
       })
     );
-    tagSetting = new import_obsidian11.Setting(containerEl).setName("Frontmatter highlight tag").setDesc("The tag to add (e.g. 'resaltados'). Do not include the # symbol.").addText(
+    tagSetting = new import_obsidian13.Setting(containerEl).setName("Frontmatter highlight tag").setDesc("The tag to add (e.g. 'resaltados'). Do not include the # symbol.").addText(
       (text) => text.setPlaceholder("Resaltados").setValue(this.plugin.settings.frontmatterTag).onChange(async (value) => {
         this.plugin.settings.frontmatterTag = value.replace(/^#/, "");
         await this.plugin.saveSettings();
@@ -7179,7 +7736,7 @@ var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSetting
       containerEl.createEl("p", { text: "No rules learned yet.", cls: "setting-item-description" });
     } else {
       this.plugin.settings.learnedNormRules.forEach((rule, index) => {
-        new import_obsidian11.Setting(containerEl).setName(`Rule ${index + 1}`).setDesc(`Ignore: "${rule.stripPattern}"`).addButton((btn) => {
+        new import_obsidian13.Setting(containerEl).setName(`Rule ${index + 1}`).setDesc(`Ignore: "${rule.stripPattern}"`).addButton((btn) => {
           btn.setButtonText("Delete").onClick(async () => {
             this.plugin.settings.learnedNormRules.splice(index, 1);
             await this.plugin.saveSettings();
@@ -7189,7 +7746,7 @@ var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSetting
           btn.buttonEl.addClass("mod-warning");
         });
       });
-      new import_obsidian11.Setting(containerEl).addButton((btn) => {
+      new import_obsidian13.Setting(containerEl).addButton((btn) => {
         btn.setButtonText("Clear all rules").onClick(async () => {
           this.plugin.settings.learnedNormRules = [];
           await this.plugin.saveSettings();
@@ -7200,10 +7757,10 @@ var ReadingHighlighterSettingTab = class extends import_obsidian11.PluginSetting
       });
     }
     this.sectionHeading("Support", "h3");
-    this.renderSupportCard(new import_obsidian11.Setting(containerEl).setName("Support on Ko-fi"));
+    this.renderSupportCard(new import_obsidian13.Setting(containerEl).setName("Support on Ko-fi"));
     this.renderIssuesLink(
-      new import_obsidian11.Setting(containerEl).setName("Report a bug or suggest an idea").setDesc("Open an issue on GitHub.")
+      new import_obsidian13.Setting(containerEl).setName("Report a bug or suggest an idea").setDesc("Open an issue on GitHub.")
     );
-    new import_obsidian11.Setting(containerEl).setName("Version").setDesc(this.versionText());
+    new import_obsidian13.Setting(containerEl).setName("Version").setDesc(this.versionText());
   }
 };

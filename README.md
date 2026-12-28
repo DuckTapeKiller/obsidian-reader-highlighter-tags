@@ -169,15 +169,15 @@ Double-click a highlight or an annotation, or double-tap it on a phone, to write
 The **⋯** button on a highlight lets you copy it, annotate it, edit it, remove it, or remove every highlight in the note. **Bulk** merges neighbouring highlights of the same colour, recolours the note, and converts old HTML highlights.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/DuckTapeKiller/obsidian-reader-highlighter-tags/main/docs/images/navigator-both.webp" alt="The navigator in Both mode, highlights above and two footnotes below." width="300">
+  <img src="https://raw.githubusercontent.com/DuckTapeKiller/obsidian-reader-highlighter-tags/main/docs/images/navigator-both.webp" alt="The navigator in Both mode: four highlights, one with its annotation listed below it, and one other footnote at the end." width="300">
   &nbsp;&nbsp;
-  <img src="https://raw.githubusercontent.com/DuckTapeKiller/obsidian-reader-highlighter-tags/main/docs/images/navigator-menus.webp" alt="Two menus. A highlight's menu: Copy, Edit, Remove highlight, Remove all highlights. The Bulk menu: Merge adjacent highlights, Recolour highlights, Convert HTML highlights to native." width="480">
+  <img src="https://raw.githubusercontent.com/DuckTapeKiller/obsidian-reader-highlighter-tags/main/docs/images/navigator-menus.webp" alt="Two menus. A highlight's menu: Copy, Edit annotation, Edit, Remove highlight, Remove all highlights. The Bulk menu: Merge adjacent highlights, Recolour highlights, Convert HTML highlights to native." width="480">
 </p>
 
 **Edit** opens one highlight in a dialog: change its colour, its tags, or its annotation, or remove it. **Recolour** changes every highlight of one colour at once.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/DuckTapeKiller/obsidian-reader-highlighter-tags/main/docs/images/edit-highlight.webp" alt="The Edit highlight dialog: a preview of the text, the colour set to Green, Quote this, the tag simplicity, and the annotation." width="440">
+  <img src="https://raw.githubusercontent.com/DuckTapeKiller/obsidian-reader-highlighter-tags/main/docs/images/edit-highlight.webp" alt="The Edit highlight dialog: a preview of the text, the colour set to Green, Quote this, the tag simplicity, and the annotation in a large box." width="440">
   &nbsp;&nbsp;
   <img src="https://raw.githubusercontent.com/DuckTapeKiller/obsidian-reader-highlighter-tags/main/docs/images/recolour.webp" alt="The Recolour highlights dialog, set to change yellow highlights to green." width="440">
 </p>

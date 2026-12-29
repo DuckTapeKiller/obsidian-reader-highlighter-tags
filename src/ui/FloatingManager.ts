@@ -396,7 +396,9 @@ export class FloatingManager {
             }
             let node: Node | null = sel.anchorNode;
             while (node && node !== activeDocument.body) {
-                if (node.nodeName === "PRE" || node.nodeName === "CODE") {
+                // Code within a line can be highlighted; a block of it cannot.
+                if (node.nodeName === "PRE") {
+                    this._selectionSnapshot = null;
                     this.hide();
                     return;
                 }

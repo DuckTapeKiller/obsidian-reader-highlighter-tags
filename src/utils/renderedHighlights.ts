@@ -13,8 +13,9 @@ export function rememberSection(el: HTMLElement, ctx: MarkdownPostProcessorConte
     sections.set(el, ctx);
 }
 
-function sectionOf(element: Element): HTMLElement | null {
-    for (let node: Element | null = element; node; node = node.parentElement) {
+export function sectionOf(from: Node): HTMLElement | null {
+    const element = from.nodeType === 1 ? (from as Element) : from.parentElement;
+    for (let node = element; node; node = node.parentElement) {
         if (sections.has(node)) return node as HTMLElement;
     }
     return null;
@@ -24,6 +25,20 @@ function sectionOf(element: Element): HTMLElement | null {
 export function sourcePathOf(element: Element): string | null {
     const section = sectionOf(element);
     return section ? (sections.get(section)?.sourcePath ?? null) : null;
+}
+
+export interface SectionSource {
+    path: string;
+    /** First and last line, or null when Obsidian does not say. */
+    lines: { start: number; end: number } | null;
+}
+
+/** The note a section comes from, and its lines there. */
+export function sectionSource(section: HTMLElement): SectionSource | null {
+    const context = sections.get(section);
+    if (!context) return null;
+    const info = context.getSectionInfo(section);
+    return { path: context.sourcePath, lines: info ? { start: info.lineStart, end: info.lineEnd } : null };
 }
 
 /** Source text as it reads once rendered: no link targets, no formatting. */

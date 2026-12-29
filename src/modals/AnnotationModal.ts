@@ -1,5 +1,5 @@
 import { App, Modal, TextAreaComponent } from "obsidian";
-import { growWithContent, submitOnEnter } from "../ui/noteInput";
+import { growWithContent, keepAboveKeyboard, submitOnEnter } from "../ui/noteInput";
 
 /**
  * Modal for writing the annotation of a passage, a new one or the one it has.
@@ -51,13 +51,14 @@ export class AnnotationModal extends Modal {
         window.setTimeout(() => textArea.inputEl.focus(), 50);
 
         // Footer with buttons
-        const footer = contentEl.createDiv({ cls: "modal-footer" });
+        const footer = this.modalEl.createDiv({ cls: "modal-footer" });
 
         const cancelBtn = footer.createEl("button", { text: "Cancel" });
         cancelBtn.onclick = () => this.close();
 
         const submitBtn = footer.createEl("button", { text: editing ? "Save" : "Add annotation", cls: "mod-cta" });
         submitBtn.onclick = () => this.submit();
+        keepAboveKeyboard(this);
     }
 
     submit() {

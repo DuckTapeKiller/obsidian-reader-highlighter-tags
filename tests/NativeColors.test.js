@@ -98,7 +98,13 @@ describe("tagging a coloured highlight", () => {
         const ctx = await setup(raw, '<p><mark data-highlight="purple">Uno dos.</mark> Tres.</p>');
         const parsed = await ctx.plugin.app.vault.read();
         const start = parsed.indexOf("Uno");
-        await ctx.plugin.applyMarkdownModification(ctx.view.file, "", start, start + "Uno dos.".length, "tag", "idea");
+        await ctx.plugin.applyMarkdownModification(
+            ctx.view.file,
+            "",
+            { start, end: start + "Uno dos.".length },
+            "tag",
+            "idea"
+        );
         expect(ctx.out()).toBe("#idea ==🟣Uno dos.== Tres.");
     });
 });

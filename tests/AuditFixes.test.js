@@ -215,7 +215,7 @@ describe("a number at the start of a line that is not a list", () => {
         const ctx = await setup(raw, "<p>3.12. Sustantivos epicenos: la concordancia.</p>");
         const node = textNodes(ctx.content)[0];
         await highlightRange(ctx, node, 0, node, 1);
-        expect(ctx.out()).toBe("==3.==12. Sustantivos epicenos: la concordancia.\n");
+        expect(ctx.out()).toBe("==3==.12. Sustantivos epicenos: la concordancia.\n");
     });
     it("is still left out when it is a list marker", async () => {
         const raw = "1. Primer punto de la lista\n";
@@ -232,7 +232,7 @@ describe("a number followed by a no-break space", () => {
         const ctx = await setup(raw, "<p>1.\u00a0<strong>Definición</strong></p>");
         const node = textNodes(ctx.content)[0];
         await highlightRange(ctx, node, 0, node, 1);
-        expect(ctx.out()).toBe("==1.==\u00a0**Definición**\n");
+        expect(ctx.out()).toBe("==1==.\u00a0**Definición**\n");
     });
 });
 
@@ -252,7 +252,7 @@ describe("a footnote that reads like a bibliography entry", () => {
         const lines = ctx.out().split("\n");
         expect(lines[2]).toBe(`- ${entry}`);
         expect(lines[6]).toBe(
-            `[^30]: Fleeman, M. (2003). ==Laci:== Inside the Laci Peterson Murder. New York: St. Martin's Press.`
+            `[^30]: Fleeman, M. (2003). ==Laci==: Inside the Laci Peterson Murder. New York: St. Martin's Press.`
         );
     });
 });

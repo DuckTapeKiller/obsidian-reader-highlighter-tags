@@ -2,15 +2,15 @@
 // links and tags around the selection render as they did. Most cases below are
 // lines from real notes that earlier versions broke.
 import { describe, it, expect } from "vitest";
-import { emphasisPairs, hasUnpairedDelimiter, highlightInLine } from "../src/utils/inlineMarkdown";
+import { emphasisPairs, highlightInLine, REMOVED } from "../src/utils/inlineMarkdown";
 import { setup, textNodes, highlightRange } from "./WritePath.test.js";
 
 /** Highlight the `nth` occurrence of `needle` in `line` directly. */
-function hl(line, needle, nth = 0, { open = "==", tag = "", whole = false } = {}) {
+function hl(line, needle, nth = 0, { open = "==", tag = "" } = {}) {
     let at = -1;
     for (let k = 0; k <= nth; k++) at = line.indexOf(needle, at + 1);
     if (at < 0) throw new Error("needle not found: " + needle);
-    return highlightInLine(line, at, at + needle.length, open, tag, whole);
+    return highlightInLine(line, at, at + needle.length, open, tag);
 }
 
 const pairs = (text) => emphasisPairs(text).map((p) => text.slice(p.open[0], p.close[1]));
@@ -20,28 +20,31 @@ describe("emphasisPairs", () => {
         expect(pairs("**a** *b* _c_ ~~d~~ ==e==")).toEqual(["**a**", "*b*", "_c_", "~~d~~", "==e=="]);
     });
     it("nests bold and italic in a triple run", () => {
-        expect(pairs("***x***")).toEqual(["**x**", "***x***"]);
+        expect(pairs("***x***")).toEqual(["*x*", "***x***"]);
     });
     it("leaves plain-text stars and underscores alone", () => {
         expect(pairs("snake_case_name and 2 * 3 = 6")).toEqual([]);
     });
-    it("does not pair across a code span, a URL or an escape", () => {
-        expect(pairs("`a*b` c* \\*d* https://x.org/a_b_c")).toEqual([]);
+    it("opens none in a code span, a URL or an escape", () => {
+        expect(pairs("`a*b` c \\*d https://x.org/a_b_c e_ *f*")).toEqual(["*f*"]);
+    });
+    // Each as Obsidian 1.16 renders it, where it departs from CommonMark.
+    it("takes the first thing that can close, whatever stands between", () => {
+        expect(pairs("2 * 3 * 4")).toEqual(["* 3 *"]);
+        expect(pairs("a* b *c* d")).toEqual(["* b *"]);
+        expect(pairs("*a `b*` c*")).toEqual(["*a `b*"]);
+        expect(pairs("==a `b==c` d==")).toEqual(["==a `b=="]);
+        expect(pairs("==a\\== b==")).toEqual(["==a\\=="]);
+        expect(pairs("**5 a *b* c")).toEqual(["*5 a *"]);
+        expect(pairs("*5 y **10 euros. *Fin*")).toEqual(["*5 y **10 euros. *"]);
+        expect(pairs("====joven====")).toEqual(["===joven=="]);
+        expect(pairs("a_b_ c")).toEqual(["_b_"]);
+        expect(pairs("_a b_c d_")).toEqual(["_a b_c d_"]);
+        expect(pairs("a ~~ b ~~ c == d == e")).toEqual([]);
     });
     it("keeps a link's text a scope of its own", () => {
-        expect(pairs("*a [b* c](u) d")).toEqual([]);
+        expect(pairs("[a *b](u) c*")).toEqual([]);
         expect(pairs("[*b*](u)")).toEqual(["*b*"]);
-    });
-});
-
-describe("hasUnpairedDelimiter", () => {
-    it("is false for well-formed lines", () => {
-        expect(hasUnpairedDelimiter("The *Times*, the **Guardian** and ~~x~~.")).toBe(false);
-        expect(hasUnpairedDelimiter("snake_case and 2 * 3")).toBe(false);
-    });
-    it("is true when a delimiter that could open or close has no partner", () => {
-        expect(hasUnpairedDelimiter("**Newspapers. The *Times*, the *Guardian*")).toBe(true);
-        expect(hasUnpairedDelimiter("*p, *b, *m")).toBe(true);
     });
 });
 
@@ -102,18 +105,18 @@ describe("highlightInLine", () => {
     it("writes a removed marker back at its edge", () => {
         // An existing highlight right after a tag, merged into the new one:
         // without its marker the tag would run into the highlighted text.
-        const line = "#escritores/leopoldo_marechalLeopoldo Marechal: «De todo».";
+        const line = `#escritores/leopoldo_marechal${REMOVED}Leopoldo Marechal: «De todo».`;
         const start = line.indexOf("Leopoldo M");
-        expect(highlightInLine(line, start, line.length, "==", "", true)).toBe(
+        expect(highlightInLine(line, start, line.length, "==", "")).toBe(
             "#escritores/leopoldo_marechal==Leopoldo Marechal: «De todo».=="
         );
     });
     it("writes a colour", () => {
         expect(hl("**one two three**", "one", 0, { open: "==🔴" })).toBe("**==🔴one== two three**");
     });
-    it("writes a tag before the highlight, outside the bold", () => {
-        expect(hl("**one two three**", "*one", 0, { tag: "#t " })).toBe("*#t *==one== two three**");
-        expect(hl("x **one two three**", "**one", 0, { tag: "#t " })).toBe("x #t **==one== two three**");
+    it("writes a tag straight before the highlight", () => {
+        expect(hl("**one two three**", "*one", 0, { tag: "#t " })).toBe("**#t ==one== two three**");
+        expect(hl("x **one two three**", "**one", 0, { tag: "#t " })).toBe("x **#t ==one== two three**");
     });
     it("never writes a tag inside an escape", () => {
         // The selection starts between a backslash and the star it escapes.

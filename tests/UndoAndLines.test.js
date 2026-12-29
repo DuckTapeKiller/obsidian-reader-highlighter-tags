@@ -24,7 +24,7 @@ describe("a stray `==` before the selection", () => {
     it("is escaped so it cannot pair with the new highlight", async () => {
         const ctx = await setup("a ==b == c and more\n", "<p>a ==b == c and more</p>");
         const out = await highlightWord(ctx, "more");
-        expect(out).toBe("a \\==b == c and ==more==\n");
+        expect(out).toBe("a \\=\\=b == c and ==more==\n");
         // Read as Obsidian reads it: one highlight, and it is "more".
         const line = out.split("\n")[0];
         expect(highlightMarkerPairs(line).map((p) => line.slice(p.openEnd, p.close))).toEqual(["more"]);
@@ -40,12 +40,12 @@ describe("a selection before a closing bracket at the end of a line", () => {
         [
             "a (see this)\nNext line here\n",
             "<p>a (see this)<br>Next line here</p>",
-            "a (see ==this)==\nNext line here\n",
+            "a (see ==this==)\nNext line here\n",
         ],
         [
             "he said «this»\nNext line here\n",
             "<p>he said «this»<br>Next line here</p>",
-            "he said ==«this»==\nNext line here\n",
+            "he said «==this==»\nNext line here\n",
         ],
     ]) {
         it(`highlights only its own line: ${JSON.stringify(raw.split("\n")[0])}`, async () => {

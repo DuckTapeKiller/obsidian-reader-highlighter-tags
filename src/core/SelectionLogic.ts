@@ -1,5 +1,7 @@
 import { App, TFile, MarkdownView } from "obsidian";
 import { BlockKind, SourceBlock, splitSourceBlocks, findBlockAt } from "../utils/sourceBlocks";
+import type { SourceSpan } from "../utils/highlightWriter";
+import { visibleText, visibleWords } from "../utils/selectionSource";
 import type { SelectionHint } from "../utils/blockOccurrence";
 import { highlightMarkerPairs } from "../utils/colors";
 
@@ -82,11 +84,13 @@ interface FailureReport {
     bestGuessContext: string;
 }
 
-interface PhysicalResult {
+export interface PhysicalResult {
     file: TFile;
     start: number;
     end: number;
     raw: string;
+    /** The stretches selected, when they are more than the one from start to end. */
+    spans?: SourceSpan[];
 }
 
 const BLOCK_LEVEL_TAGS_FOR_SPLIT = new Set([
@@ -264,23 +268,12 @@ export class SelectionLogic {
         }
 
         if (candidates.length === 0) {
-            candidates = this.findFuzzyCandidates(bodyContent, snippet, 0);
-            diagnostics.strategies.fuzzyMatch = { tried: true, found: candidates.length };
-        }
-
-        // Note 1: findProximityCandidates is last resort (Position 6)
-        if (candidates.length === 0) {
-            candidates = this.findProximityCandidates(bodyContent, snippet, 0);
-            diagnostics.strategies.proximityMatch = { tried: true, found: candidates.length };
-        }
-
-        if (candidates.length === 0) {
             // Reading view renders a footnote reference as a superscript number,
             // so a selection reads `Rebelión1` where the source says
             // `Rebelión[^a]` — an extra character the matcher cannot skip,
             // because every strategy skips tokens in the *source*, never in the
-            // snippet. Retry once without those markers. This only runs after a
-            // failure, so it can add matches but never change an existing one.
+            // snippet. Retry once without those markers. This only runs when
+            // the exact strategies fail, and before the approximate ones.
             // Written with a capture group rather than a lookbehind: lookbehind
             // is unsupported on iOS before 16.4, and Obsidian runs there.
             // A marker follows a letter or punctuation, never a digit: the digits
@@ -294,10 +287,30 @@ export class SelectionLogic {
                 ];
                 for (const retry of retries) {
                     candidates = retry(bodyContent, withoutMarkers);
-                    if (candidates.length > 0) break;
+                    if (candidates.length === 0) continue;
+                    snippet = withoutMarkers;
+                    break;
                 }
                 diagnostics.strategies.footnoteMarkerRetry = { tried: true, found: candidates.length };
             }
+        }
+
+        // The last two look for something like the selection. What they find is
+        // only used when it reads the same: highlighting other words than the
+        // ones selected is worse than asking.
+        const selectedWords = snippet.normalize("NFC").replace(/[^\p{L}\p{N}]+/gu, "");
+        const readsAlike = (found: Candidate) =>
+            visibleWords(bodyContent, found.start, found.end).normalize("NFC") === selectedWords;
+
+        if (candidates.length === 0) {
+            candidates = this.findFuzzyCandidates(bodyContent, snippet, 0).filter(readsAlike);
+            diagnostics.strategies.fuzzyMatch = { tried: true, found: candidates.length };
+        }
+
+        // Note 1: findProximityCandidates is last resort (Position 6)
+        if (candidates.length === 0) {
+            candidates = this.findProximityCandidates(bodyContent, snippet, 0).filter(readsAlike);
+            diagnostics.strategies.proximityMatch = { tried: true, found: candidates.length };
         }
 
         if (candidates.length === 0) {
@@ -336,7 +349,41 @@ export class SelectionLogic {
             return null;
         }
 
-        return this.mapVirtualToPhysical(result.start, result.end, virtual.segments);
+        const fitted = this.fitPunctuation(fullRaw, result, snippet);
+        return this.mapVirtualToPhysical(fitted.start, fitted.end, virtual.segments);
+    }
+
+    /**
+     * The strategies above match words, and can leave out the punctuation the
+     * selection begins or ends with. Take in what was selected, and no more.
+     */
+    fitPunctuation(raw: string, found: { start: number; end: number }, snippet: string) {
+        const plain = (text: string) =>
+            text.replace(/[“”„]/g, '"').replace(/[‘’‚]/g, "'").replace(/[–—]/g, "-").replace(/\s+/g, "");
+        const shown = plain(visibleText(raw, found.start, found.end));
+        const selected = plain(snippet);
+        const extend = (from: number, step: 1 | -1, wanted: string[]) => {
+            let reach = from;
+            let at = from;
+            for (const char of wanted) {
+                while (raw[at] !== char && /[ \t*_~=\\]/.test(raw[at] ?? "")) at += step;
+                if (plain(raw[at] ?? "") !== char) break;
+                at += step;
+                reach = at;
+            }
+            return reach;
+        };
+        const edges = { start: found.start, end: found.end };
+        const after = selected.match(/[^\p{L}\p{N}]+$/u)?.[0] ?? "";
+        const has = shown.match(/[^\p{L}\p{N}]+$/u)?.[0] ?? "";
+        if (after.startsWith(has)) edges.end = extend(found.end, 1, [...after.slice(has.length)]);
+        const before = selected.match(/^[^\p{L}\p{N}]+/u)?.[0] ?? "";
+        const had = shown.match(/^[^\p{L}\p{N}]+/u)?.[0] ?? "";
+        if (before.endsWith(had)) {
+            const missing = [...before.slice(0, before.length - had.length)].reverse();
+            edges.start = extend(found.start - 1, -1, missing) + 1;
+        }
+        return edges;
     }
 
     async resolveVirtualContent(

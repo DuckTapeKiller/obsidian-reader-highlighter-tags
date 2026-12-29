@@ -2,13 +2,7 @@ import { ItemView, MarkdownView, Menu, MenuItem, Platform, WorkspaceLeaf, TFile,
 import type ReadingHighlighterPlugin from "../main";
 import { getHighlightsFromContent } from "../utils/export";
 import type { Highlight } from "../utils/highlights";
-import {
-    parseFootnoteRefs,
-    parseFootnotes,
-    parseHighlights,
-    locateHighlight,
-    removeHighlightFromRaw,
-} from "../utils/highlights";
+import { extrasOf, joinWords, parseFootnoteRefs, parseFootnotes, locateHighlight } from "../utils/highlights";
 import type { HighlightWithFile } from "../utils/canvas";
 import { markOfHighlight, stripMarkdown } from "../utils/renderedHighlights";
 import { BulkRecolorModal } from "../modals/BulkRecolorModal";
@@ -647,6 +641,17 @@ export class HighlightNavigatorView extends ItemView {
                 .onClick(() => void this.removeSingleHighlight(item));
         });
 
+        const extras = extrasOf(item);
+        if (extras.length) {
+            menu.addItem((mi: MenuItem) => {
+                mi.setTitle(`Remove all: ${joinWords(["highlight", ...extras])}`)
+                    .setIcon("eraser")
+                    .onClick(() => void this.removeSingleHighlight(item, true));
+            });
+        }
+
+        menu.addSeparator();
+
         menu.addItem((mi: MenuItem) => {
             mi.setTitle("Remove all highlights (note)")
                 .setIcon("eraser")
@@ -660,29 +665,12 @@ export class HighlightNavigatorView extends ItemView {
         menu.showAtMouseEvent(event);
     }
 
-    /**
-     * Delete one highlight, leaving its text in place. Removing a single
-     * highlight previously meant opening the edit modal, which is several taps
-     * for the most common cleanup there is.
-     */
-    async removeSingleHighlight(item: Highlight) {
+    /** Delete one highlight, leaving its text in place; with `everything`, its tags and annotation too. */
+    async removeSingleHighlight(item: Highlight, everything = false) {
         const currentFile = this.currentFile;
         if (!currentFile) return;
         try {
-            await this.plugin.saveUndoState(currentFile);
-            let found = false;
-            const result = await this.app.vault.process(currentFile, (data) => {
-                const highlight = locateHighlight(parseHighlights(data), item);
-                if (!highlight) return data;
-                found = true;
-                return removeHighlightFromRaw(data, highlight);
-            });
-            if (found) {
-                await this.plugin.recordUndoResult(currentFile, result);
-                this.plugin.noticeWithUndo("Highlight removed.");
-            } else {
-                this.plugin.notify("Highlight not found (it may have moved).");
-            }
+            await this.plugin.removeHighlight(currentFile, item, everything);
             await this.refresh(true);
         } catch (err) {
             console.error("Reader Highlighter Tags: failed to remove highlight.", err);

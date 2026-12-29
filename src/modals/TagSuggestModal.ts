@@ -1,5 +1,6 @@
 import { Modal } from "obsidian";
 import type ReadingHighlighterPlugin from "../main";
+import { keepAboveKeyboard } from "../ui/noteInput";
 
 interface MetadataCacheWithTags {
     getTags(): Record<string, number>;
@@ -116,6 +117,7 @@ export class TagSuggestModal extends Modal {
         });
 
         this.renderSuggestions("");
+        keepAboveKeyboard(this);
     }
 
     /**

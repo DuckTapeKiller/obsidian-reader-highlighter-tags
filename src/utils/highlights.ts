@@ -1,3 +1,5 @@
+import { needsSpaceBefore } from "./inlineParser";
+import { readNote } from "./visibleSource";
 import {
     highlightMarkerPairs,
     literalCharacters,
@@ -505,6 +507,35 @@ export function removeHighlightFromRaw(raw: string, highlight: Highlight | null)
     return before + inner + after;
 }
 
+/** `a`, `a and b`, `a, b and c`. */
+export function joinWords(words: string[]): string {
+    return words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
+}
+
+/** What a highlight has besides its text: `tags`, `annotation`, both or neither. */
+export function extrasOf(highlight: Highlight): string[] {
+    return [highlight.tagsText ? "tags" : "", highlight.footnoteId ? "annotation" : ""].filter(Boolean);
+}
+
+/**
+ * Remove a highlight with the tags before it and its annotation, leaving its
+ * text. Other footnotes in it stay, and so does the annotation's own when
+ * something else refers to it.
+ */
+export function removeHighlightAndExtrasFromRaw(raw: string, highlight: Highlight | null): string {
+    if (!highlight) return raw;
+    const id = highlight.footnoteId;
+    const updated = applyDeletions(raw, [
+        { start: highlight.tagsStart ?? 0, end: highlight.tagsEnd ?? 0 },
+        { start: highlight.openTagStart, end: highlight.innerStart },
+        { start: highlight.innerEnd, end: highlight.closeTagEnd },
+        ...highlight.footnoteRefs.filter((ref) => ref.id === id),
+    ]);
+    if (!id || parseFootnoteRefs(updated).some((ref) => ref.id === id)) return updated;
+    const def = parseFootnotes(updated).get(id);
+    return def ? removeDefinition(updated, def) : updated;
+}
+
 export function updateHighlightTagsInRaw(raw: string, highlight: Highlight | null, newTagsText: string): string {
     if (!highlight) return raw;
     const normalized = normalizeTagsText(newTagsText);
@@ -588,7 +619,11 @@ function removeDefinition(raw: string, def: Footnote): string {
 export function addFootnoteToRaw(raw: string, offset: number, text: string): string {
     const newline = detectNewline(raw);
     const id = nextNumericFootnoteId(raw);
-    const withRef = `${raw.slice(0, offset)}[^${id}]${raw.slice(offset)}`;
+    const from = raw.lastIndexOf("\n", offset - 1) + 1;
+    const to = raw.indexOf("\n", offset);
+    const line = raw.slice(from, to < 0 ? raw.length : to);
+    const space = needsSpaceBefore(line, offset - from, { references: readNote(raw).references }) ? " " : "";
+    const withRef = `${raw.slice(0, offset)}${space}[^${id}]${raw.slice(offset)}`;
     return `${withRef.trimEnd()}${newline}${newline}${footnoteDefinition(id, text, newline)}${newline}`;
 }
 

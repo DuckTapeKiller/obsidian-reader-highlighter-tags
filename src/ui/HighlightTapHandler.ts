@@ -1,7 +1,7 @@
 import { MarkdownView, Menu, Platform, TFile } from "obsidian";
 import type ReadingHighlighterPlugin from "../main";
 import { highlightOfMark, sourcePathOf } from "../utils/renderedHighlights";
-import type { Highlight } from "../utils/highlights";
+import { extrasOf, joinWords, type Highlight } from "../utils/highlights";
 
 const TAPPABLE_CLASS = "reading-highlighter-tappable";
 
@@ -127,6 +127,15 @@ export class HighlightTapHandler {
                 .setIcon("trash-2")
                 .onClick(() => this.plugin.runAction(this.plugin.removeHighlight(file, highlight)))
         );
+        const extras = extrasOf(highlight);
+        if (extras.length) {
+            menu.addItem((item) =>
+                item
+                    .setTitle(`Remove all: ${joinWords(["highlight", ...extras])}`)
+                    .setIcon("eraser")
+                    .onClick(() => this.plugin.runAction(this.plugin.removeHighlight(file, highlight, true)))
+            );
+        }
         return menu;
     }
 }

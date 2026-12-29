@@ -1,11 +1,14 @@
-import { Modal, Setting, TFile } from "obsidian";
+import { Modal, setTooltip, Setting, TFile } from "obsidian";
 import type ReadingHighlighterPlugin from "../main";
 import { TagSuggestModal } from "./TagSuggestModal";
-import { growWithContent } from "../ui/noteInput";
+import { growWithContent, keepAboveKeyboard } from "../ui/noteInput";
 import {
     parseHighlights,
     findHighlightById,
     locateHighlight,
+    extrasOf,
+    joinWords,
+    removeHighlightAndExtrasFromRaw,
     removeHighlightFromRaw,
     updateHighlightAnnotationInRaw,
     updateHighlightColorInRaw,
@@ -137,19 +140,29 @@ export class HighlightEditModal extends Modal {
             this.state.annotation = (e.target as HTMLTextAreaElement).value;
         };
 
-        const footer = contentEl.createDiv({ cls: "modal-footer highlight-edit-footer" });
+        // Beside the content, not in it: the content scrolls, the buttons stay.
+        const footer = modalEl.createDiv({ cls: "modal-footer highlight-edit-footer" });
 
         const cancelBtn = footer.createEl("button", { text: "Cancel" });
         cancelBtn.onclick = () => this.close();
 
         const removeBtn = footer.createEl("button", { text: "Remove highlight" });
-        removeBtn.onclick = () => void this.applyEdits({ remove: true });
+        removeBtn.onclick = () => void this.applyEdits("highlight");
+
+        const extras = extrasOf(highlight);
+        if (extras.length) {
+            const removeAllBtn = footer.createEl("button", { text: "Remove all" });
+            setTooltip(removeAllBtn, `Remove ${joinWords(["highlight", ...extras])}`);
+            removeAllBtn.onclick = () => void this.applyEdits("all");
+        }
 
         const applyBtn = footer.createEl("button", { text: "Apply", cls: "mod-cta" });
-        applyBtn.onclick = () => void this.applyEdits({ remove: false });
+        applyBtn.onclick = () => void this.applyEdits();
+        keepAboveKeyboard(this);
     }
 
-    async applyEdits({ remove }: { remove: boolean }) {
+    /** Apply what the dialog holds, or remove the highlight, alone or with its tags and annotation. */
+    async applyEdits(remove?: "highlight" | "all") {
         try {
             await this.plugin.saveUndoState(this.file);
 
@@ -161,10 +174,8 @@ export class HighlightEditModal extends Modal {
                     throw new Error("Highlight not found (it may have moved).");
                 }
 
-                if (remove) {
-                    raw = removeHighlightFromRaw(raw, highlight);
-                    return raw;
-                }
+                if (remove === "all") return removeHighlightAndExtrasFromRaw(raw, highlight);
+                if (remove) return removeHighlightFromRaw(raw, highlight);
 
                 raw = updateHighlightTagsInRaw(raw, highlight, this.state.tags);
 
@@ -194,7 +205,8 @@ export class HighlightEditModal extends Modal {
             await this.plugin.recordUndoResult(this.file, finalRaw);
             this.onApplied(finalRaw);
             this.close();
-            this.plugin.noticeWithUndo(remove ? "Highlight removed." : "Highlight updated.");
+            const removed = ["Highlight", ...(remove === "all" ? extrasOf(this.highlight) : [])];
+            this.plugin.noticeWithUndo(remove ? `${joinWords(removed)} removed.` : "Highlight updated.");
         } catch (err) {
             console.error(err);
             this.plugin.notify(err instanceof Error ? err.message : "Failed to update highlight.");

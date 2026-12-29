@@ -1,4 +1,4 @@
-import { Platform } from "obsidian";
+import { Platform, type Modal } from "obsidian";
 
 /** Let a text box grow with what is written in it; styles.css sets the limits. */
 export function growWithContent(input: HTMLTextAreaElement): void {
@@ -26,4 +26,40 @@ export function submitOnEnter(input: HTMLTextAreaElement, submit: () => void): v
         evt.preventDefault();
         submit();
     });
+}
+
+/**
+ * On a phone, keep a dialog in the part of the screen the keyboard leaves, with
+ * the box being written in in view. Obsidian gives the keyboard's height as
+ * `--keyboard-height`, which styles.css reads; what covers the screen without
+ * it is measured here.
+ */
+export function keepAboveKeyboard(modal: Modal): void {
+    const { modalEl, contentEl } = modal;
+    const win = modalEl.ownerDocument.defaultView;
+    if (!Platform.isMobile || !win) return;
+    const viewport = win.visualViewport;
+    const showInput = () => {
+        const active = modalEl.ownerDocument.activeElement;
+        if (active && contentEl.contains(active)) active.scrollIntoView({ block: "nearest" });
+    };
+    const measure = () => {
+        const covered = viewport ? win.innerHeight - viewport.height - viewport.offsetTop : 0;
+        modalEl.setCssProps({ "--rht-covered": `${Math.max(0, Math.round(covered))}px` });
+    };
+    // The dialog gets shorter when the keyboard comes up, whoever says so, and
+    // has no size once it is closed.
+    const resized = new ResizeObserver(() => {
+        if (modalEl.isConnected) {
+            showInput();
+            return;
+        }
+        resized.disconnect();
+        viewport?.removeEventListener("resize", measure);
+    });
+    resized.observe(modalEl);
+    viewport?.addEventListener("resize", measure);
+    contentEl.addEventListener("focusin", showInput);
+    contentEl.addEventListener("input", showInput);
+    measure();
 }

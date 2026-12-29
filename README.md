@@ -124,7 +124,7 @@ The tag button highlights the selection and puts tags in front of it: `#simplici
 
 The annotate button attaches a comment to the selection. It is stored as a standard Markdown footnote: a numbered reference after the passage and the comment at the end of the note. Any Markdown app can read it, and you can review it in the navigator.
 
-To annotate something you have already highlighted, click or tap the highlight in reading view and choose **Add annotation**, or **Edit annotation** if it has one. The same menu edits the highlight's colour and tags, copies it or removes it. Clear an annotation's text to remove it. You can turn the menu off in the settings.
+To annotate something you have already highlighted, click or tap the highlight in reading view and choose **Add annotation**, or **Edit annotation** if it has one. The same menu edits the highlight's colour and tags, copies it or removes it. **Remove highlight** takes away the highlight only; **Remove all** also deletes its tags and its annotation. Clear an annotation's text to remove it. You can turn the menu off in the settings.
 
 An annotation can have several lines, paragraphs and lists. Enter saves it and Shift+Enter starts a new line; on a phone Enter starts a new line and the button saves.
 

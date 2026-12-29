@@ -1,3 +1,5 @@
+import { emphasisPairs } from "./inlineParser";
+
 /**
  * Obsidian's native highlight colours.
  *
@@ -124,40 +126,20 @@ export function literalCharacters(text: string): boolean[] {
 }
 
 /**
- * The highlights in one line of `text`, read as Obsidian reads them: an
- * opening `==` must be followed by a character that is not whitespace, a
- * closing `==` must follow one, and `==` inside a code span or escaped is
- * plain text. So `if x == 1 or y == 2` and `` `a == b` `` hold no highlight,
- * while `a==b==c` does. Markers pair left to right, each opener with the
- * first closer after it.
+ * The highlights in one line of `text`, as Obsidian reads them: an opening
+ * `==` must be followed by a character that is not white space, a closing one
+ * must follow one, and the first that can close a highlight does. An opening
+ * `==` in code or escaped is plain text. So `if x == 1 or y == 2` and
+ * `` `a == b` `` hold no highlight, while `a==b==c` does.
  */
 export function highlightMarkerPairs(text: string): HighlightMarkers[] {
-    const masked = literalCharacters(text);
-    const isMarker = (k: number) => text[k] === "=" && text[k + 1] === "=" && !masked[k] && !masked[k + 1];
-    const pairs: HighlightMarkers[] = [];
-    let i = 0;
-    while (i < text.length - 1) {
-        if (!isMarker(i) || i + 2 >= text.length || /\s/.test(text[i + 2])) {
-            i++;
-            continue;
-        }
-        let close = -1;
-        for (let j = i + 3; j < text.length - 1; j++) {
-            if (text[j] === "\n") break;
-            if (isMarker(j) && !/\s/.test(text[j - 1])) {
-                close = j;
-                break;
-            }
-        }
-        if (close === -1) {
-            i++;
-            continue;
-        }
-        const colour = colorAt(text, i + 2);
-        pairs.push({ open: i, openEnd: i + 2 + colour.length, close, color: colour.color });
-        i = close + 2;
-    }
-    return pairs;
+    if (!text.includes("==")) return [];
+    return emphasisPairs(text)
+        .filter((pair) => pair.char === "=")
+        .map(({ open, close }) => {
+            const colour = colorAt(text, open[1]);
+            return { open: open[0], openEnd: open[1] + colour.length, close: close[0], color: colour.color };
+        });
 }
 
 /**

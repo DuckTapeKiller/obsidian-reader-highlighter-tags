@@ -16,7 +16,7 @@ import {
     type SettingGroupItem,
 } from "obsidian";
 import { FloatingManager, type SelectionSnapshot } from "./ui/FloatingManager";
-import { SelectionLogic } from "./core/SelectionLogic";
+import { SelectionLogic, type PhysicalResult } from "./core/SelectionLogic";
 import { TagSuggestModal } from "./modals/TagSuggestModal";
 import { AnnotationModal } from "./modals/AnnotationModal";
 import { HighlightNavigatorView, HIGHLIGHT_NAVIGATOR_VIEW } from "./views/HighlightNavigator";
@@ -31,6 +31,9 @@ import {
     recolorHighlightsInRaw,
     removeAllHighlightsFromRaw,
     removeFootnoteFromRaw,
+    extrasOf,
+    joinWords,
+    removeHighlightAndExtrasFromRaw,
     removeHighlightFromRaw,
     removeAllFootnotesFromRaw,
     parseFootnotes,
@@ -48,18 +51,24 @@ import {
     HIGHLIGHT_COLORS,
     isHighlightColor,
     nearestHighlightColor,
-    stripHighlightMarkers,
     wrapHighlight,
     type HighlightColor,
 } from "./utils/colors";
 import { getSelectedOccurrence, type SelectionHint } from "./utils/blockOccurrence";
-import { kindForTag, splitSourceBlocks, type BlockKind } from "./utils/sourceBlocks";
-import { emphasisPairs, highlightInLine } from "./utils/inlineMarkdown";
+import { kindForTag, type BlockKind } from "./utils/sourceBlocks";
+import {
+    highlightable,
+    referencePosition,
+    removeHighlights,
+    writeHighlights,
+    type SourceSpan,
+} from "./utils/highlightWriter";
 import { BulkRecolorModal } from "./modals/BulkRecolorModal";
 import { confirmAction } from "./modals/ConfirmModal";
 import { HighlightEditModal } from "./modals/HighlightEditModal";
 import { HighlightTapHandler } from "./ui/HighlightTapHandler";
 import { rememberSection } from "./utils/renderedHighlights";
+import { locateRange, selectedWords, showsWords } from "./utils/selectionSource";
 
 /** A change the plugin made, kept so it can be undone. */
 export interface UndoEntry {
@@ -67,6 +76,9 @@ export interface UndoEntry {
     original: string;
     after?: string;
 }
+
+/** Shown when Obsidian would leave the `==` of a highlight as text there. */
+const NOT_HIGHLIGHTABLE = "Obsidian cannot highlight that: it is code, HTML or an image.";
 
 /** How many changes back undo can go. */
 const MAX_UNDO_STEPS = 20;
@@ -660,10 +672,15 @@ export default class ReadingHighlighterPlugin extends Plugin {
         const rawSnippet = selectionSnapshot?.text || this.selectionFor(view)?.toString() || "";
 
         let snippet = rawSnippet;
+        let covered = range;
         if (this.settings.enableSmartParagraphSelection && blocks.length === 1 && contextElement) {
             const blockText = this.getElementText(contextElement);
             if (blockText) {
                 snippet = blockText;
+                covered = contextElement.ownerDocument.createRange();
+                covered.selectNodeContents(contextElement);
+                const nested = contextElement.tagName === "LI" ? contextElement.querySelector("ul, ol") : null;
+                if (nested) covered.setEndBefore(nested);
             }
         }
 
@@ -671,6 +688,7 @@ export default class ReadingHighlighterPlugin extends Plugin {
             element: contextElement,
             blocks,
             snippet,
+            range: covered,
             text: contextElement ? this.getElementText(contextElement) : null,
         };
     }
@@ -756,7 +774,7 @@ export default class ReadingHighlighterPlugin extends Plugin {
             snippet,
             contextElement,
             blocks: selectionContext?.blocks || [],
-            range: this.getSelectionRange(selectionSnapshot),
+            range: selectionContext?.range ?? this.getSelectionRange(selectionSnapshot),
             contextText: contextElement ? this.getElementText(contextElement) : null,
             occurrenceIndex: this.getSelectionOccurrence(view, contextElement),
             withinBlock: this.getWithinBlockHint(contextElement, selectionSnapshot, snippet),
@@ -805,6 +823,51 @@ export default class ReadingHighlighterPlugin extends Plugin {
             }
         }
         return foundIndex;
+    }
+
+    /**
+     * Where the selection is in the source. Read off the rendered section when
+     * Obsidian says which lines it comes from; searched for otherwise, as when
+     * its text was typed into the recovery dialog.
+     */
+    async locateRequest(view: MarkdownView, request: SelectionRequest): Promise<PhysicalResult | null> {
+        return (await this.locateRendered(request)) ?? (await this.searchRequest(view, request));
+    }
+
+    /**
+     * The selection searched for in the source by its text. A guess, so it only
+     * counts when what it found reads as what was selected.
+     */
+    async searchRequest(view: MarkdownView, request: SelectionRequest): Promise<PhysicalResult | null> {
+        const found = await this.logic.locateSelection(
+            view.file,
+            view,
+            request.snippet,
+            request.contextText,
+            request.occurrenceIndex,
+            request.withinBlock,
+            request.contextKind
+        );
+        return found && (await this.readsAsSelected(found, request)) ? found : null;
+    }
+
+    async readsAsSelected(found: LocatedRange, request: SelectionRequest): Promise<boolean> {
+        if (!request.range) return true;
+        const raw = await this.app.vault.read(found.file);
+        return showsWords(raw, found.start, found.end, selectedWords(request.range));
+    }
+
+    async locateRendered(request: SelectionRequest): Promise<PhysicalResult | null> {
+        if (!request.range) return null;
+        const files = new Map<string, TFile>();
+        const found = await locateRange(request.range, async (path) => {
+            const file = this.app.vault.getAbstractFileByPath(path);
+            if (!(file instanceof TFile)) return null;
+            files.set(path, file);
+            return this.app.vault.read(file);
+        });
+        const file = found && files.get(found.path);
+        return found && file ? { ...found, file } : null;
     }
 
     async saveUndoState(file: TFile) {
@@ -972,12 +1035,11 @@ export default class ReadingHighlighterPlugin extends Plugin {
      *
      * A multi-block selection is contiguous, though, so only its two ends need
      * locating. Anchor on the first and last blocks and apply a single edit
-     * across the span between them; `applyMarkdownModification` already walks a
-     * multi-line range line by line, keeping each line's `- ` or `#` prefix
-     * outside its highlight. Locating every block instead would be O(blocks)
-     * whole-file scans — minutes of frozen UI on a long article.
+     * across the span between them, which is written line by line. Locating
+     * every block instead would be O(blocks) whole-file scans — minutes of
+     * frozen UI on a long article.
      */
-    async highlightSpanningBlocks(view: MarkdownView, request: SelectionRequest, mode: string, payload: string) {
+    async highlightSpanningBlocks(view: MarkdownView, request: SelectionRequest, mode: "highlight", payload: string) {
         if (!request.range || !view.file) return false;
         const blocks = request.blocks;
 
@@ -1001,8 +1063,10 @@ export default class ReadingHighlighterPlugin extends Plugin {
         const end = Math.max(head.end, tail.end);
         if (end <= start) return false;
 
+        if (!(await this.readsAsSelected({ file: head.file, start, end }, request))) return false;
+
         await this.saveUndoState(head.file);
-        await this.applyMarkdownModification(head.file, "", start, end, mode, payload);
+        if (!(await this.applyMarkdownModification(head.file, "", { start, end }, mode, payload))) return "nothing";
         return true;
     }
 
@@ -1024,10 +1088,15 @@ export default class ReadingHighlighterPlugin extends Plugin {
         // markers, footnote references and existing highlights — against the
         // source in one go, and it simply fails, leaving the user with the
         // recovery dialog. Each block on its own matches reliably.
-        if (request.blocks.length > 1) {
+        const exact = await this.locateRendered(request);
+        if (!exact && request.blocks.length > 1) {
             const ok = await this.highlightSpanningBlocks(view, request, mode, payload);
             if (!ok) {
                 this.handleSelectionFailure(view, request, "highlightSelection");
+                return;
+            }
+            if (ok === "nothing") {
+                this.notify(NOT_HIGHLIGHTABLE);
                 return;
             }
             this.restoreScroll(view, scrollPos);
@@ -1036,15 +1105,7 @@ export default class ReadingHighlighterPlugin extends Plugin {
             return;
         }
 
-        const result = await this.logic.locateSelection(
-            view.file,
-            view,
-            request.snippet,
-            request.contextText,
-            request.occurrenceIndex,
-            request.withinBlock,
-            request.contextKind
-        );
+        const result = exact ?? (await this.searchRequest(view, request));
 
         if (!result) {
             this.handleSelectionFailure(view, request, "highlightSelection");
@@ -1054,7 +1115,10 @@ export default class ReadingHighlighterPlugin extends Plugin {
         const targetFile = result.file;
         await this.saveUndoState(targetFile);
 
-        await this.applyMarkdownModification(targetFile, "", result.start, result.end, mode, payload);
+        if (!(await this.applyMarkdownModification(targetFile, "", result.spans ?? result, mode, payload))) {
+            this.notify(NOT_HIGHLIGHTABLE);
+            return;
+        }
         this.restoreScroll(view, scrollPos);
         sel?.removeAllRanges();
 
@@ -1207,15 +1271,7 @@ export default class ReadingHighlighterPlugin extends Plugin {
         }
         const scrollPos = getScroll(view);
 
-        const result = await this.logic.locateSelection(
-            view.file,
-            view,
-            request.snippet,
-            request.contextText,
-            request.occurrenceIndex,
-            request.withinBlock,
-            request.contextKind
-        );
+        const result = await this.locateRequest(view, request);
 
         if (!result) {
             this.handleSelectionFailure(view, request, "tagSelection");
@@ -1226,15 +1282,7 @@ export default class ReadingHighlighterPlugin extends Plugin {
         await this.saveUndoState(targetFile);
 
         new TagSuggestModal(this, async (tag) => {
-            const newResult = await this.logic.locateSelection(
-                view.file,
-                view,
-                request.snippet,
-                request.contextText,
-                request.occurrenceIndex,
-                request.withinBlock,
-                request.contextKind
-            );
+            const newResult = await this.locateRequest(view, request);
             if (!newResult) {
                 this.notify("Selection lost - file may have changed.");
                 return;
@@ -1244,7 +1292,10 @@ export default class ReadingHighlighterPlugin extends Plugin {
                 this.addRecentTag(tag);
             }
 
-            await this.applyMarkdownModification(targetFile, "", newResult.start, newResult.end, "tag", tag);
+            if (!(await this.applyMarkdownModification(targetFile, "", newResult.spans ?? newResult, "tag", tag))) {
+                this.notify(NOT_HIGHLIGHTABLE);
+                return;
+            }
             this.restoreScroll(view, scrollPos);
             this.selectionFor(view)?.removeAllRanges();
             this.noticeWithUndo("Tagged.");
@@ -1270,15 +1321,7 @@ export default class ReadingHighlighterPlugin extends Plugin {
         }
         const scrollPos = getScroll(view);
 
-        const result = await this.logic.locateSelection(
-            view.file,
-            view,
-            request.snippet,
-            request.contextText,
-            request.occurrenceIndex,
-            request.withinBlock,
-            request.contextKind
-        );
+        const result = await this.locateRequest(view, request);
 
         if (!result) {
             this.handleSelectionFailure(view, request, "annotateSelection");
@@ -1286,6 +1329,12 @@ export default class ReadingHighlighterPlugin extends Plugin {
         }
 
         const targetFile = result.file;
+        const source = await this.app.vault.read(targetFile);
+        const selected = highlightable(source, result.spans ?? [result]);
+        if (!selected) {
+            this.notify("There is no text of the note there to annotate.");
+            return;
+        }
         const finish = () => {
             this.restoreScroll(view, scrollPos);
             this.selectionFor(view)?.removeAllRanges();
@@ -1293,31 +1342,24 @@ export default class ReadingHighlighterPlugin extends Plugin {
 
         // A highlight that has its annotation gets that one to edit. Adding
         // again left it with two footnotes side by side.
-        const annotated = annotatedHighlightAt(await this.app.vault.read(targetFile), result.start, result.end);
+        const annotated = annotatedHighlightAt(source, selected.start, selected.end);
         if (annotated) {
             this.editAnnotation(targetFile, annotated, finish);
             return;
         }
 
         const add = async (comment: string) => {
-            const newResult = await this.logic.locateSelection(
-                view.file,
-                view,
-                request.snippet,
-                request.contextText,
-                request.occurrenceIndex,
-                request.withinBlock,
-                request.contextKind
-            );
+            const newResult = await this.locateRequest(view, request);
             if (!newResult) {
                 this.notify("Selection lost - file may have changed.");
                 return;
             }
 
             await this.saveUndoState(targetFile);
-            const written = await this.app.vault.process(targetFile, (data) =>
-                addFootnoteToRaw(data, newResult.end, comment)
-            );
+            const written = await this.app.vault.process(targetFile, (data) => {
+                const end = highlightable(data, newResult.spans ?? [newResult])?.end ?? newResult.end;
+                return addFootnoteToRaw(data, referencePosition(data, end), comment);
+            });
             await this.recordUndoResult(targetFile, written);
             finish();
             this.noticeWithUndo("Annotation added.");
@@ -1372,21 +1414,22 @@ export default class ReadingHighlighterPlugin extends Plugin {
         new HighlightEditModal(this, file, highlight, onApplied).open();
     }
 
-    /** Delete one highlight, leaving its text in place. */
-    async removeHighlight(file: TFile, highlight: Highlight) {
+    /** Delete one highlight, leaving its text in place; with `everything`, its tags and annotation too. */
+    async removeHighlight(file: TFile, highlight: Highlight, everything = false) {
         await this.saveUndoState(file);
         let found = false;
         const written = await this.app.vault.process(file, (data) => {
             const current = locateHighlight(parseHighlights(data), highlight);
             found = current !== null;
-            return removeHighlightFromRaw(data, current);
+            return everything ? removeHighlightAndExtrasFromRaw(data, current) : removeHighlightFromRaw(data, current);
         });
         if (!found) {
             this.notify("Highlight not found (it may have moved).");
             return;
         }
         await this.recordUndoResult(file, written);
-        this.noticeWithUndo("Highlight removed.");
+        const removed = ["Highlight", ...(everything ? extrasOf(highlight) : [])];
+        this.noticeWithUndo(`${joinWords(removed)} removed.`);
     }
 
     async copyHighlightText(text: string) {
@@ -1403,15 +1446,7 @@ export default class ReadingHighlighterPlugin extends Plugin {
         }
         const scrollPos = getScroll(view);
 
-        const result = await this.logic.locateSelection(
-            view.file,
-            view,
-            request.snippet,
-            request.contextText,
-            request.occurrenceIndex,
-            request.withinBlock,
-            request.contextKind
-        );
+        const result = await this.locateRequest(view, request);
 
         if (!result) {
             this.handleSelectionFailure(view, request, "removeHighlightSelection");
@@ -1420,7 +1455,10 @@ export default class ReadingHighlighterPlugin extends Plugin {
 
         const targetFile = result.file;
         await this.saveUndoState(targetFile);
-        await this.applyMarkdownModification(targetFile, "", result.start, result.end, "remove");
+        if (!(await this.applyMarkdownModification(targetFile, "", result.spans ?? result, "remove"))) {
+            this.notify("No highlight there.");
+            return;
+        }
         this.noticeWithUndo("Highlighting removed.");
         this.restoreScroll(view, scrollPos);
         sel?.removeAllRanges();
@@ -1616,15 +1654,7 @@ export default class ReadingHighlighterPlugin extends Plugin {
         if (!request) return;
         const scrollPos = getScroll(view);
 
-        const result = await this.logic.locateSelection(
-            view.file,
-            view,
-            request.snippet,
-            request.contextText,
-            request.occurrenceIndex,
-            request.withinBlock,
-            request.contextKind
-        );
+        const result = await this.locateRequest(view, request);
         if (!result) {
             this.handleSelectionFailure(view, request, "applyColorHighlight", color);
             return;
@@ -1632,7 +1662,11 @@ export default class ReadingHighlighterPlugin extends Plugin {
 
         const targetFile = result.file;
         await this.saveUndoState(targetFile);
-        await this.applyMarkdownModification(targetFile, result.raw, result.start, result.end, "color", color, autoTag);
+        const spans = result.spans ?? result;
+        if (!(await this.applyMarkdownModification(targetFile, result.raw, spans, "color", color, autoTag))) {
+            this.notify(NOT_HIGHLIGHTABLE);
+            return;
+        }
         this.restoreScroll(view, scrollPos);
         sel?.removeAllRanges();
         this.noticeWithUndo("Highlighted.");
@@ -1787,52 +1821,6 @@ export default class ReadingHighlighterPlugin extends Plugin {
         return toDisplayString(value).trim();
     }
 
-    splitMarkdownLine(line: string) {
-        const indentMatch = line.match(/^\s*/);
-        const indent = indentMatch ? indentMatch[0] : "";
-        let remainder = line.substring(indent.length);
-        let prefix = "";
-        // Markdown takes only a space or a tab after a marker: "1.\u00a0Usos",
-        // with a no-break space, is a paragraph, not a list item.
-        const heading = /^#{1,6}[ \t]+/;
-        const prefixPatterns = [
-            /^>\s*/,
-            heading,
-            /^-[ \t]\[[ xX]\][ \t]+/,
-            // A marker alone on its line is an empty list item.
-            /^[-*+](?:[ \t]+|$)/,
-            /^\d{1,3}[.)](?:[ \t]+|$)/,
-            /^\[\^[^\]]+\]:\s*/,
-            /^\[![^\]]+\]\s*/,
-        ];
-        let matched = true;
-        while (matched && remainder) {
-            matched = false;
-            for (const pattern of prefixPatterns) {
-                const match = remainder.match(pattern);
-                if (match) {
-                    prefix += match[0];
-                    remainder = remainder.substring(match[0].length);
-                    // A heading's text is not a list: "### 2. Functions"
-                    // keeps its "2.".
-                    matched = pattern !== heading;
-                    break;
-                }
-            }
-        }
-        return { indent, prefix, content: remainder };
-    }
-
-    getLineStart(raw: string, offset: number) {
-        const lineBreak = raw.lastIndexOf("\n", Math.max(0, offset - 1));
-        return lineBreak === -1 ? 0 : lineBreak + 1;
-    }
-
-    getLineEnd(raw: string, offset: number) {
-        const lineBreak = raw.indexOf("\n", offset);
-        return lineBreak === -1 ? raw.length : lineBreak;
-    }
-
     needsYamlQuotes(value: string) {
         const trimmedValue = String(value || "").trim();
         return (
@@ -1858,379 +1846,43 @@ export default class ReadingHighlighterPlugin extends Plugin {
         return this.needsYamlQuotes(normalized) ? `"${normalized.replace(/"/g, '\\"')}"` : normalized;
     }
 
-    /** The full line of `raw` containing `offset`. */
-    lineContaining(raw: string, offset: number): string {
-        return raw.substring(this.getLineStart(raw, offset), this.getLineEnd(raw, offset));
-    }
-
     /**
-     * Cell ranges of a table row, split on unescaped pipes only.
-     *
-     * `\|` is an escaped pipe: it is content, not a column boundary. Splitting
-     * on it tears wiki links (`[[Note\|Alias]]`) and code spans (`` `a \| b` ``)
-     * in half and writes a marker into the middle of them.
+     * Highlight, tag or clear what `range` covers in `file`, given as its text
+     * or read from it. False when there was nothing to write: only code, an
+     * image or the like, or no highlight to remove.
      */
-    splitTableCells(line: string): { start: number; end: number }[] {
-        const cells: { start: number; end: number }[] = [];
-        let cursor = 0;
-        for (let i = 0; i < line.length; i++) {
-            if (line[i] === "\\") {
-                i++;
-                continue;
-            }
-            if (line[i] === "|") {
-                cells.push({ start: cursor, end: i });
-                cursor = i + 1;
-            }
-        }
-        cells.push({ start: cursor, end: line.length });
-        return cells;
-    }
-
-    /**
-     * Rewrite one table row, wrapping only the cells the selection covers.
-     *
-     * Highlighting a row cannot be done by wrapping the selected span: a `==`
-     * pair spanning a `|` swallows the column boundary and the table stops
-     * rendering as a table. Each covered cell gets its own pair instead.
-     */
-    applyToTableRow(
-        line: string,
-        lineStart: number,
-        selectionStart: number,
-        selectionEnd: number,
-        mode: string,
-        color: HighlightColor | null
-    ): string {
-        const cells = this.splitTableCells(line);
-        const pieces: string[] = [];
-
-        cells.forEach((cell, index) => {
-            const text = line.substring(cell.start, cell.end);
-            const stripped = stripHighlightMarkers(text.replace(/<mark[^>]*>/g, "").replace(/<\/mark>/g, ""));
-            const trimmed = stripped.trim();
-
-            // The fragments outside the outer pipes are not cells.
-            const isEdge = index === 0 || index === cells.length - 1;
-            // Coverage is measured against the cell's *content*, not its padding.
-            // A match can run a little past a cell boundary — the flexible
-            // matcher treats spaces and `|` as skippable — and counting the
-            // padding would drag the neighbouring cell in with it.
-            let contentStart = cell.start;
-            let contentEnd = cell.end;
-            while (contentStart < contentEnd && /\s/.test(line[contentStart])) contentStart++;
-            while (contentEnd > contentStart && /\s/.test(line[contentEnd - 1])) contentEnd--;
-            const covered = lineStart + contentEnd > selectionStart && lineStart + contentStart < selectionEnd;
-
-            if (isEdge || !trimmed || !covered || mode === "remove") {
-                pieces.push(mode === "remove" ? stripped : covered && !isEdge ? stripped : text);
-                return;
-            }
-
-            pieces.push(wrapHighlight(stripped, color));
-        });
-
-        return pieces.join("|");
-    }
-
-    isTableAlignmentRow(line: string) {
-        return /^\s*\|(\s*:?-+:?\s*\|)+\s*$/.test(line);
-    }
-
-    isTableDataRow(line: string) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("|")) return false;
-        if (this.isTableAlignmentRow(line)) return false;
-        return (trimmed.match(/\|/g) || []).length >= 2;
-    }
-
     async applyMarkdownModification(
         file: TFile,
         raw: string,
-        start: number,
-        end: number,
-        mode: string,
+        range: SourceSpan | SourceSpan[],
+        mode: "highlight" | "color" | "tag" | "remove",
         payload = "",
         autoTag = ""
-    ) {
+    ): Promise<boolean> {
         if (!raw) {
             raw = await this.app.vault.read(file);
         }
-        let expandedStart = start;
-        let expandedEnd = end;
-        // The highlights Obsidian renders. A `==` that is not one of their
-        // markers — a comparison, code — is text and is never taken in or
-        // removed.
-        const existingHighlights = parseHighlights(raw).highlights;
-        const markerStarts = new Set(existingHighlights.flatMap((h) => [h.openTagStart, h.closeTagStart]));
-        let bodyStart = 0;
-        if (raw.startsWith("---")) {
-            const secondDash = raw.indexOf("---", 3);
-            if (secondDash !== -1) {
-                bodyStart = secondDash + 3;
-            }
-        }
-        let expanded = true;
-        while (expanded) {
-            expanded = false;
-            const preceding = raw.substring(0, expandedStart);
-            const matchBack = preceding.match(/(<mark[^>]*>|\*\*|==|~~|\*|_|\[\[|\[\^[^\]]+\]:?\s?|[([{"'«“‘‹])$/);
-            const backIsText = matchBack?.[0] === "==" && !markerStarts.has(expandedStart - 2);
-            if (matchBack && !backIsText && expandedStart > bodyStart) {
-                const newStart = expandedStart - matchBack[0].length;
-                if (newStart >= bodyStart) {
-                    expandedStart = newStart;
-                    expanded = true;
-                }
-            }
-            const following = raw.substring(expandedEnd);
-            // Expanded to include balanced punctuation, quotes (including « »), and footnotes
-            const matchForward = following.match(
-                /^(<\/mark>|\*\*|==|~~|\*|_|\]\]|\]\([^)]+\)|\[\^[^\]]+\]|[.?!,;:]["']?|[)\]}"'»”’›.?!,;:][ \t]?)/
-            );
-            if (matchForward && !(matchForward[0] === "==" && !markerStarts.has(expandedEnd))) {
-                expandedEnd += matchForward[0].length;
-                expanded = true;
-            }
-        }
-        // Obsidian shows a wikilink's text exactly as written, so a marker
-        // inside `[[…]]` either shows as text or, in the link's target, breaks
-        // the link. A selection reaching into one takes the whole link.
-        const linkScanStart = this.getLineStart(raw, expandedStart);
-        const linkScan = raw.substring(linkScanStart, this.getLineEnd(raw, expandedEnd));
-        for (const link of linkScan.matchAll(/!?\[\[(?:[^\]\n]|\](?!\]))*\]\]/g)) {
-            const linkStart = linkScanStart + link.index;
-            const linkEnd = linkStart + link[0].length;
-            if (linkStart < expandedStart && expandedStart < linkEnd) expandedStart = linkStart;
-            if (linkStart < expandedEnd && expandedEnd < linkEnd) expandedEnd = linkEnd;
-        }
-        // Merge with any highlight the selection overlaps.
-        //
-        // Extending a highlight — selecting from inside it out past its end —
-        // otherwise consumes the existing closing marker (the wrap step strips
-        // every `==` inside the selected span) and leaves the original opening
-        // marker unpaired, so one highlight becomes two broken fragments. Widen
-        // the range to the union of the selection and every highlight it touches;
-        // the interior markers are then stripped as usual and a single pair is
-        // written around the whole span.
-        // The first highlight merged in lends its colour, so extending or
-        // tagging a coloured highlight keeps it coloured.
-        let mergedColor: HighlightColor | null = null;
-        let mergedAny = false;
-        if (mode === "highlight" || mode === "color" || mode === "tag" || mode === "remove") {
-            for (const existing of existingHighlights) {
-                const overlaps = existing.openTagStart < expandedEnd && existing.closeTagEnd > expandedStart;
-                if (!overlaps) continue;
-                if (!mergedAny) mergedColor = existing.color;
-                mergedAny = true;
-                expandedStart = Math.min(expandedStart, existing.openTagStart);
-                expandedEnd = Math.max(expandedEnd, existing.closeTagEnd);
-            }
-        }
+        const spans = Array.isArray(range) ? range : [range];
+        const sanitizeTag = (t: string) => t.trim().replace(/^#/, "").replace(/\s+/g, "_");
+        const tags: string[] = [];
+        if (this.settings.defaultTagPrefix && mode !== "remove") tags.push(this.settings.defaultTagPrefix);
+        if (mode === "tag") tags.push(...payload.split(/\s+/));
+        if (autoTag) tags.push(autoTag);
+        const tagText = tags
+            .map(sanitizeTag)
+            .filter(Boolean)
+            .map((t) => `#${t} `)
+            .join("");
         // A colour button sets the colour; the plain button and tagging keep
         // what is there, or fall back to the default colour.
-        const color: HighlightColor | null =
-            mode === "color" && isHighlightColor(payload)
-                ? payload
-                : mergedAny
-                  ? mergedColor
-                  : this.settings.defaultHighlightColor || null;
-
-        // A selection across lines is not widened to whole lines: from the
-        // middle of one paragraph to the middle of the next, only the selected
-        // part of each is highlighted. The first and last lines keep the text
-        // outside the selection as `lineHead` and `lineTail` below.
-        // A table row must be rewritten as whole cells, so the range is widened
-        // to full lines — but the caller's own range is kept, because only the
-        // cells it actually covers should be highlighted.
-        const selectionStart = expandedStart;
-        const selectionEnd = expandedEnd;
-        if (
-            this.isTableDataRow(this.lineContaining(raw, expandedStart)) ||
-            this.isTableDataRow(this.lineContaining(raw, expandedEnd))
-        ) {
-            expandedStart = this.getLineStart(raw, expandedStart);
-            expandedEnd = this.getLineEnd(raw, expandedEnd);
-        }
-
-        const selectedText = raw.substring(expandedStart, expandedEnd);
-        const newline = raw.includes("\r\n") ? "\r\n" : "\n";
-        const lines = selectedText.split(/\r?\n/);
-        // Absolute offset of each line, so a table row can work out which of its
-        // cells the selection covers.
-        const lineOffsets: number[] = [];
-        let runningOffset = expandedStart;
-        for (const line of lines) {
-            lineOffsets.push(runningOffset);
-            runningOffset += line.length + newline.length;
-        }
-        let fullTag = "";
-        const sanitizeTag = (t: string) => t.trim().replace(/^#/, "").replace(/\s+/g, "_");
-        if (mode === "tag" && payload) {
-            const prefix = this.settings.defaultTagPrefix ? sanitizeTag(this.settings.defaultTagPrefix) : "";
-            const cleanPayload = payload
-                .split(/\s+/)
-                .map(sanitizeTag)
-                .filter((t) => t)
-                .map((t) => `#${t}`)
-                .join(" ");
-            if (prefix) {
-                fullTag = `#${sanitizeTag(prefix)} ${cleanPayload}`;
-            } else {
-                fullTag = cleanPayload;
-            }
-        } else if ((mode === "highlight" || mode === "color") && this.settings.defaultTagPrefix) {
-            const autoTagSetting = sanitizeTag(this.settings.defaultTagPrefix);
-            if (autoTagSetting) {
-                fullTag = `#${autoTagSetting}`;
-            }
-        }
-        if (autoTag) {
-            const cleanAutoTag = sanitizeTag(autoTag);
-            fullTag = fullTag ? `${fullTag} #${cleanAutoTag}` : `#${cleanAutoTag}`;
-        }
-        // The markers of the highlights now inside the range: the ones to
-        // remove before writing it back.
-        const markerRanges = existingHighlights
-            .filter((h) => h.openTagStart >= expandedStart && h.closeTagEnd <= expandedEnd)
-            .flatMap((h): [number, number][] => [
-                [h.openTagStart, h.openTagEnd],
-                [h.closeTagStart, h.closeTagEnd],
-            ]);
-        const withoutMarkers = (line: string, lineStart: number) => {
-            let out = "";
-            for (let k = 0; k < line.length; k++) {
-                const at = lineStart + k;
-                if (!markerRanges.some(([a, b]) => at >= a && at < b)) out += line[k];
-            }
-            return out;
+        const marker = (merged: HighlightColor | null | undefined) => {
+            const kept = merged === undefined ? this.settings.defaultHighlightColor || null : merged;
+            const color = mode === "color" && isHighlightColor(payload) ? payload : kept;
+            return `==${color ? COLOR_EMOJI[color] : ""}`;
         };
-        // Where each kept character of a line came from in `raw`.
-        const keptOffsets = (line: string, lineStart: number) => {
-            const offsets: number[] = [];
-            for (let k = 0; k < line.length; k++) {
-                const at = lineStart + k;
-                if (!markerRanges.some(([a, b]) => at >= a && at < b)) offsets.push(at);
-            }
-            return offsets;
-        };
-        // Delimiters that pair with a partner on another line of their
-        // paragraph — an italic poem, a bold passage across soft line breaks.
-        // Highlighted line by line, each line alone would look unpaired.
-        const crossLineDelimiters = new Set<number>();
-        if (mode === "highlight" || mode === "tag" || mode === "color") {
-            for (const block of splitSourceBlocks(raw)) {
-                if (block.end <= expandedStart || block.start >= expandedEnd) continue;
-                const text = raw.substring(block.start, block.end);
-                if (!text.includes("\n")) continue;
-                // Quote markers are not part of the paragraph's text; blank them
-                // so offsets stay put.
-                const paragraph = text.replace(/^[ \t]*(?:>[ \t]?)+/gm, (m) => " ".repeat(m.length));
-                for (const pair of emphasisPairs(paragraph)) {
-                    if (!paragraph.slice(pair.open[1], pair.close[0]).includes("\n")) continue;
-                    for (const [a, b] of [pair.open, pair.close]) {
-                        for (let k = a; k < b; k++) crossLineDelimiters.add(block.start + k);
-                    }
-                }
-            }
-        }
-        // The text of the first and last lines outside the range. Lines are
-        // written back whole: a highlight can need a stray `==` before or
-        // after it escaped, so that the stray cannot pair with it.
-        const lineHead = raw.substring(this.getLineStart(raw, expandedStart), expandedStart);
-        const lineTail = raw.substring(expandedEnd, this.getLineEnd(raw, expandedEnd));
-        const processLine = (line: string, lineIndex: number): string | { whole: string } => {
-            let cleanLine = line.replace(/<mark[^>]*>/g, "").replace(/<\/mark>/g, "");
-            if (this.isTableAlignmentRow(line)) return line;
-            if (this.isTableDataRow(line)) {
-                return this.applyToTableRow(line, lineOffsets[lineIndex], selectionStart, selectionEnd, mode, color);
-            }
-            if (mode === "highlight" || mode === "color" || mode === "tag" || mode === "remove") {
-                cleanLine = withoutMarkers(line, lineOffsets[lineIndex]);
-            } else if (mode === "bold") {
-                cleanLine = cleanLine.split("**").join("");
-            } else if (mode === "italic") {
-                cleanLine = cleanLine.split("*").join("");
-            }
-            if (mode === "remove") return cleanLine;
-            // List markers, quote markers and heading hashes are only syntax at
-            // the start of a line. Selected text that merely begins with "3. "
-            // keeps it.
-            const atLineStart = lineIndex > 0 || !lineHead.trim();
-            // Read the markers off the whole line, not off the selected part of
-            // it: "3." selected out of "3.12. Sustantivos" is no list item.
-            const rest = lineIndex === lines.length - 1 ? lineTail : "";
-            const markers = atLineStart ? this.splitMarkdownLine(cleanLine + rest) : null;
-            const markerLength = markers
-                ? Math.min(markers.indent.length + markers.prefix.length, cleanLine.length)
-                : 0;
-            const indent = cleanLine.slice(0, markerLength);
-            const prefix = "";
-            const content = cleanLine.slice(markerLength);
-            if (!content.trim()) return line;
-
-            // Extract leading and trailing whitespace to preserve it outside the highlight
-            const leadWS = content.match(/^(\s*)/)?.[1] || "";
-            const trailWS = content.match(/(\s*)$/)?.[1] || "";
-            const actualContent = content.substring(leadWS.length, content.length - trailWS.length);
-
-            if (!actualContent) return line;
-
-            const tagStr = fullTag ? `${fullTag} ` : "";
-            let wrappedContent = actualContent;
-
-            if (mode === "highlight" || mode === "tag" || mode === "color") {
-                // Read with the rest of its line, so a bold, italic or
-                // struck-through delimiter can be matched with a partner
-                // outside the selection and kept with it.
-                const before = lineIndex === 0 ? lineHead : "";
-                const after = lineIndex === lines.length - 1 ? lineTail : "";
-                const head = `${before}${indent}${prefix}${leadWS}`;
-                // An existing highlight's marker removed at an edge must be
-                // written back there.
-                const lineStart = lineOffsets[lineIndex];
-                const firstChar = lineStart + (line.length - line.trimStart().length);
-                const afterLastChar = lineStart + line.trimEnd().length;
-                const markerAtEdge =
-                    (lineIndex === 0 && markerRanges.some(([a]) => a === firstChar)) ||
-                    (lineIndex === lines.length - 1 && markerRanges.some(([, b]) => b === afterLastChar));
-                // The context is `before`, the line without its removed markers,
-                // and `after`: map each character back to `raw`.
-                const contextOffsets = [
-                    ...Array.from({ length: before.length }, (_, k) => expandedStart - before.length + k),
-                    ...keptOffsets(line, lineOffsets[lineIndex]),
-                    ...Array.from({ length: after.length }, (_, k) => expandedEnd + k),
-                ];
-                const crossLine = contextOffsets.flatMap((at, k) => (crossLineDelimiters.has(at) ? [k] : []));
-                const written = highlightInLine(
-                    `${head}${actualContent}${trailWS}${after}`,
-                    head.length,
-                    head.length + actualContent.length,
-                    `==${color ? COLOR_EMOJI[color] : ""}`,
-                    tagStr,
-                    markerAtEdge,
-                    crossLine
-                );
-                return { whole: written };
-            } else if (mode === "bold") {
-                wrappedContent = `**${actualContent}**`;
-            } else if (mode === "italic") {
-                wrappedContent = `*${actualContent}*`;
-            }
-
-            return `${indent}${prefix}${leadWS}${tagStr}${wrappedContent}${trailWS}`;
-        };
-        const processedLines = lines.map((line, lineIndex) => {
-            const result = processLine(line, lineIndex);
-            if (typeof result !== "string") return result.whole;
-            const before = lineIndex === 0 ? lineHead : "";
-            const after = lineIndex === lines.length - 1 ? lineTail : "";
-            return `${before}${result}${after}`;
-        });
-        const replaceBlock = processedLines.join(newline);
-        const replaceStart = expandedStart - lineHead.length;
-        const replaceEnd = expandedEnd + lineTail.length;
-        const newContent = raw.substring(0, replaceStart) + replaceBlock + raw.substring(replaceEnd);
+        const newContent =
+            mode === "remove" ? removeHighlights(raw, spans) : writeHighlights(raw, spans, { marker, tags: tagText });
+        if (newContent === null) return false;
         await this.app.vault.modify(file, newContent);
         if (mode !== "remove" && this.settings.enableFrontmatterTag && this.settings.frontmatterTag) {
             const targetTag = this.formatFrontmatterTag(this.settings.frontmatterTag);
@@ -2270,6 +1922,7 @@ export default class ReadingHighlighterPlugin extends Plugin {
         // Read back rather than reuse newContent: the frontmatter step above
         // may have written to the note again.
         await this.recordUndoResult(file);
+        return true;
     }
 
     restoreScroll(view: MarkdownView, pos: ScrollPosition) {

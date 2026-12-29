@@ -5,334 +5,123 @@
 // that runs into or out of one, must keep each `**`, `*`, `_` or `~~` with its
 // partner. `**one two**` with `one` selected becomes `**==one== two**`, and
 // `novela *Pablo y Virginia*` with `novela Pablo` selected becomes
-// `==novela== *==Pablo== y Virginia*`. A character that only looks like a
-// delimiter — the `_` in `snake_case`, the `*` in `2 * 3` — is plain text and
-// is left where it is.
+// `==novela== *==Pablo== y Virginia*`. The same goes for a link's address and
+// for HTML tags.
 //
-// Telling the two apart needs the renderer's rules, so the pairing below
-// follows CommonMark: delimiter runs, left- and right-flanking, the stricter
-// rules for `_`, the rule of three, and strikethrough and highlight runs that
-// pair only with a run of equal length. Obsidian departs from CommonMark when
-// a delimiter is left without a partner, so a line holding one is written the
-// way earlier versions wrote it rather than guessed at.
-//
-// Code spans, links, wikilinks, URLs, math, tags, comments, footnotes and
-// escapes never delimit anything, and a highlight never starts or ends inside
-// one: a marker there would show as text.
+// Code spans, wikilinks, addresses, math, tags, comments, footnotes and escapes
+// never delimit anything, and a highlight never starts or ends inside one: a
+// marker there would show as text. Obsidian ends a highlight at the first `==`
+// after it starts, even one in code or in an address, so whatever holds one is
+// left out of the highlight.
 
 import { highlightMarkerPairs } from "./colors";
+import { emphasisPairs, scan, type DelimiterPair, type InlineContext, type Wrapper } from "./inlineParser";
 
-export interface DelimiterPair {
-    char: string;
-    /** Half-open character range of the opening delimiter. */
-    open: [number, number];
-    /** Half-open character range of the closing delimiter. */
-    close: [number, number];
-}
+export { emphasisPairs };
 
-interface Run {
-    char: string;
-    start: number;
-    end: number;
-    length: number;
-    originalLength: number;
-    canOpen: boolean;
-    canClose: boolean;
-    active: boolean;
-    scope: number;
-}
+/**
+ * Stands where a marker of a highlight taken in was, and is not written. It
+ * keeps what the marker kept apart: a tag and the word highlighted after it.
+ */
+export const REMOVED = "\ue010";
 
-interface Scan {
-    /** Characters that cannot be delimiters. */
-    opaque: boolean[];
-    /** The text of each Markdown link is a scope of its own. */
-    scope: number[];
-    /** Constructs a highlight must cover whole or not at all. */
-    atoms: [number, number][];
-    /** The syntax of each Markdown link: its `[` and its `](destination)`. */
-    links: { start: number; textStart: number; textEnd: number; end: number }[];
-    /** Square brackets that are not a link, as pairs of positions. */
-    brackets: [number, number][];
-}
-
-const PUNCTUATION = /[\p{P}\p{S}]/u;
-const WHITESPACE = /\s/u;
-const ESCAPABLE = /[!-/:-@[-`{-~]/;
+const WHITESPACE = /[\s\ue010]/u;
 const WORD = /[\p{L}\p{N}]/u;
-const DELIMITER_CHARS = new Set(["*", "_", "~", "="]);
 
-const isSpace = (ch: string | undefined) => ch === undefined || WHITESPACE.test(ch);
-const isPunct = (ch: string | undefined) => ch !== undefined && PUNCTUATION.test(ch);
+const asPair = (wrapper: Wrapper): DelimiterPair => ({
+    char: "",
+    open: [wrapper.start, wrapper.textStart],
+    close: [wrapper.textEnd, wrapper.end],
+});
 
-function scan(text: string, paired: Iterable<number> = []): Scan {
-    const n = text.length;
-    const opaque: boolean[] = new Array<boolean>(n).fill(false);
-    // Delimiters already paired with a partner on another line of the
-    // paragraph are not looked at again here.
-    for (const k of paired) if (k >= 0 && k < n) opaque[k] = true;
-    const scope: number[] = new Array<number>(n).fill(0);
-    const atoms: [number, number][] = [];
-    const atom = (from: number, to: number) => {
-        for (let k = from; k < to && k < n; k++) opaque[k] = true;
-        atoms.push([from, Math.min(to, n)]);
+/** What stands in `line` and what pairs around its text. */
+function structure(line: string, context: InlineContext) {
+    const scanned = scan(line, context);
+    return {
+        // The text of an inline footnote shows elsewhere: it goes whole too.
+        atoms: [...scanned.atoms, ...scanned.notes.map((note): [number, number] => [note.start, note.end])],
+        wrappers: [
+            ...emphasisPairs(line, context, scanned),
+            ...scanned.links.map(asPair),
+            ...scanned.elements.map(asPair),
+        ],
+        links: scanned.links,
+        brackets: scanned.brackets,
+        addresses: scanned.addresses,
     };
-
-    // Escapes and code spans, left to right: a backslash stops a backtick from
-    // opening a code span, and nothing inside a code span is an escape.
-    let i = 0;
-    while (i < n) {
-        const ch = text[i];
-        if (ch === "\\" && i + 1 < n && ESCAPABLE.test(text[i + 1])) {
-            atom(i, i + 2);
-            i += 2;
-            continue;
-        }
-        if (ch === "`") {
-            let runEnd = i;
-            while (runEnd < n && text[runEnd] === "`") runEnd++;
-            const length = runEnd - i;
-            let close = -1;
-            let j = runEnd;
-            while (j < n) {
-                if (text[j] === "`") {
-                    let k = j;
-                    while (k < n && text[k] === "`") k++;
-                    if (k - j === length) {
-                        close = j;
-                        break;
-                    }
-                    j = k;
-                } else {
-                    j++;
-                }
-            }
-            if (close >= 0) {
-                atom(i, close + length);
-                i = close + length;
-            } else {
-                // An unmatched run of backticks is plain text.
-                for (let k = i; k < runEnd; k++) opaque[k] = true;
-                i = runEnd;
-            }
-            continue;
-        }
-        i++;
-    }
-
-    const mark = (pattern: RegExp, group = 0) => {
-        for (const m of text.matchAll(pattern)) {
-            const start = m.index + (group ? m[0].indexOf(m[group]) : 0);
-            const length = group ? m[group].length : m[0].length;
-            if (opaque[start]) continue;
-            atom(start, start + length);
-        }
-    };
-    mark(/!?\[\[(?:[^\]\n]|\](?!\]))*\]\]/g); // wikilinks and embeds, up to the first ]]
-    mark(/%%[\s\S]*?%%/g); // comments
-    mark(/!\[[^\]\n]*\]\([^)\n]*\)/g); // images
-    mark(/<[A-Za-z/!][^<>\n]*>/g); // HTML tags and autolinks
-    mark(/\bhttps?:\/\/[^\s<>()]+/g); // bare URLs
-    mark(/\[\^[^\]\n]+\]/g); // footnote references
-    mark(/\$\$[^$]+\$\$/g); // display math on one line
-    // Inline math. As in Obsidian, a closing `$` followed by a digit closes
-    // nothing: `US$624,000 or US$6.75` is plain text.
-    mark(/\$(?=\S)[^$\n]*\S\$(?!\d)|\$\S\$(?!\d)/g);
-    mark(/(?:^|\s)(#[\p{L}\p{N}_/-]*[\p{L}_/-][\p{L}\p{N}_/-]*)/gu, 1); // tags
-    mark(/\s\^[A-Za-z0-9-]+$/g); // block ID
-
-    // Markdown links: the destination is opaque and the text is a scope of its
-    // own.
-    const links: Scan["links"] = [];
-    let scopeId = 0;
-    for (const m of text.matchAll(/\[([^\]\n]*)\]\(([^)\n]*)\)/g)) {
-        if (opaque[m.index]) continue;
-        scopeId++;
-        const textStart = m.index + 1;
-        const textEnd = textStart + m[1].length;
-        const end = m.index + m[0].length;
-        for (let k = textStart; k < textEnd; k++) scope[k] = scopeId;
-        opaque[m.index] = true;
-        for (let k = textEnd; k < end; k++) opaque[k] = true;
-        atoms.push([textEnd, end]);
-        links.push({ start: m.index, textStart, textEnd, end });
-    }
-
-    // Other square brackets, paired innermost first. The renderer reads
-    // `[...]` as a possible link before it reads emphasis or highlights, so
-    // a marker cannot pair across one.
-    const brackets: [number, number][] = [];
-    const stack: number[] = [];
-    for (let k = 0; k < n; k++) {
-        if (opaque[k]) continue;
-        if (text[k] === "[") stack.push(k);
-        else if (text[k] === "]") {
-            const open = stack.pop();
-            if (open !== undefined) brackets.push([open, k]);
-        }
-    }
-
-    return { opaque, scope, atoms, links, brackets };
-}
-
-function delimiterRuns(text: string, opaque: boolean[], scope: number[]): Run[] {
-    const runs: Run[] = [];
-    let i = 0;
-    while (i < text.length) {
-        const ch = text[i];
-        if (opaque[i] || !DELIMITER_CHARS.has(ch)) {
-            i++;
-            continue;
-        }
-        let end = i;
-        while (end < text.length && text[end] === ch && !opaque[end] && scope[end] === scope[i]) end++;
-        const before = text[i - 1];
-        const after = text[end];
-        const leftFlanking = !isSpace(after) && (!isPunct(after) || isSpace(before) || isPunct(before));
-        const rightFlanking = !isSpace(before) && (!isPunct(before) || isSpace(after) || isPunct(after));
-        let canOpen = leftFlanking;
-        let canClose = rightFlanking;
-        if (ch === "_") {
-            canOpen = leftFlanking && (!rightFlanking || isPunct(before));
-            canClose = rightFlanking && (!leftFlanking || isPunct(after));
-        }
-        const length = end - i;
-        // `~~` strikes through and `==` highlights; a run of any other length
-        // of those characters is plain text.
-        if ((ch === "~" || ch === "=") && length !== 2) {
-            canOpen = false;
-            canClose = false;
-        }
-        runs.push({
-            char: ch,
-            start: i,
-            end,
-            length,
-            originalLength: length,
-            canOpen,
-            canClose,
-            active: true,
-            scope: scope[i],
-        });
-        i = end;
-    }
-    return runs;
-}
-
-function analyse(text: string, scanned: Scan = scan(text)): { pairs: DelimiterPair[]; unpaired: boolean } {
-    const runs = delimiterRuns(text, scanned.opaque, scanned.scope);
-    const pairs: DelimiterPair[] = [];
-
-    for (let ci = 0; ci < runs.length; ci++) {
-        const closer = runs[ci];
-        if (!closer.canClose) continue;
-        while (closer.length > 0) {
-            let found = -1;
-            for (let oi = ci - 1; oi >= 0; oi--) {
-                const opener = runs[oi];
-                if (!opener.active || opener.length === 0 || !opener.canOpen) continue;
-                if (opener.char !== closer.char || opener.scope !== closer.scope) continue;
-                if (closer.char === "*" || closer.char === "_") {
-                    const both = opener.canClose || closer.canOpen;
-                    const sum = opener.originalLength + closer.originalLength;
-                    if (
-                        both &&
-                        sum % 3 === 0 &&
-                        !(opener.originalLength % 3 === 0 && closer.originalLength % 3 === 0)
-                    ) {
-                        continue;
-                    }
-                } else if (opener.length !== closer.length) {
-                    continue;
-                }
-                found = oi;
-                break;
-            }
-            if (found < 0) break;
-            const opener = runs[found];
-            const use =
-                closer.char === "*" || closer.char === "_"
-                    ? opener.length >= 2 && closer.length >= 2
-                        ? 2
-                        : 1
-                    : closer.length;
-            pairs.push({
-                char: closer.char,
-                open: [opener.end - use, opener.end],
-                close: [closer.start, closer.start + use],
-            });
-            opener.end -= use;
-            opener.length -= use;
-            closer.start += use;
-            closer.length -= use;
-            for (let k = found + 1; k < ci; k++) runs[k].active = false;
-        }
-    }
-    const unpaired = runs.some((run) => run.length > 0 && (run.canOpen || run.canClose));
-    return { pairs, unpaired };
 }
 
 /**
- * The delimiter pairs rendered as bold, italic, strikethrough or highlight in
- * `text`, in the order they close.
+ * `[start, end)` of `line` with the markup the selected text stands in: the
+ * `**` on both sides of a bold word, the address of a link selected whole. A
+ * delimiter is taken in only with its partner. Code spans, wikilinks, addresses
+ * and escapes, which cannot hold a marker, are taken in whole when the
+ * selection reaches into one.
  */
-export function emphasisPairs(text: string): DelimiterPair[] {
-    return analyse(text).pairs;
-}
-
-/**
- * Whether `text` has a delimiter that could open or close but found no
- * partner. Obsidian resolves those differently from CommonMark — it reads
- * `**Note. The *Times*, the *Guardian*` as one italic span starting at the
- * second `*` — so where one is present, which delimiters pair cannot be known
- * here.
- */
-export function hasUnpairedDelimiter(text: string, paired: Iterable<number> = []): boolean {
-    return analyse(text, scan(text, paired)).unpaired;
+export function withMarkup(line: string, start: number, end: number, context: InlineContext = {}): [number, number] {
+    const { atoms, wrappers } = structure(line, context);
+    for (let changed = true; changed; ) {
+        changed = false;
+        for (const [a, b] of atoms) {
+            if ((a < start && start < b) || (a < end && end < b)) {
+                start = Math.min(start, a);
+                end = Math.max(end, b);
+                changed = true;
+            }
+        }
+        for (const { open, close } of wrappers) {
+            if (open[1] < start || close[0] > end || (open[0] >= start && close[1] <= end)) continue;
+            // Something of the text between the two has to be selected.
+            if (open[1] > end || close[0] < start) continue;
+            if (open[1] > start && open[0] < start) continue;
+            start = Math.min(start, open[0]);
+            end = Math.max(end, close[1]);
+            changed = true;
+        }
+    }
+    return [start, end];
 }
 
 /**
  * The stretches of `[start, end)` in `line` to wrap in `==`.
  *
  * Anything that pairs with a partner outside the selection — a delimiter, a
- * square bracket, a link's syntax — is left out, splitting the highlight
- * around it, so every pair stays wholly inside one highlight or wholly
- * outside. A stretch never starts or ends inside a code span, escape, URL or
- * the like: it takes the construct whole, or leaves it out where it reaches
- * past the selection. Whitespace at either end of a stretch stays outside its
- * markers. When the selection holds words, stretches left with only
+ * square bracket, a link's syntax, an HTML tag — is left out, splitting the
+ * highlight around it, so every pair stays wholly inside one highlight or
+ * wholly outside. A stretch never starts or ends inside a code span, escape,
+ * address or the like: it takes the construct whole, or leaves it out where it
+ * reaches past the selection. Whitespace at either end of a stretch stays
+ * outside its markers. When the selection holds words, stretches left with only
  * punctuation — a `),` taken in after a closing `*` — are dropped.
  */
-export function highlightSegments(line: string, start: number, end: number, paired: number[] = []): [number, number][] {
-    const scanned = scan(line, paired);
-    const { pairs } = analyse(line, scanned);
-    const cut = new Set<number>(paired.filter((k) => k >= start && k < end));
-    const cutPartial = (from: number, to: number, parts: [number, number][]) => {
-        const overlaps = from < end && to > start;
-        const contains = start <= from && to <= end;
-        if (!overlaps || contains) return;
-        for (const [a, b] of parts) {
-            for (let k = a; k < b; k++) if (k >= start && k < end) cut.add(k);
-        }
+export function highlightSegments(
+    line: string,
+    start: number,
+    end: number,
+    context: InlineContext = {}
+): [number, number][] {
+    const { atoms, wrappers, links, brackets, addresses } = structure(line, context);
+    const cut = new Set<number>([...(context.paired ?? [])].filter((k) => k >= start && k < end));
+    const leaveOut = (from: number, to: number) => {
+        for (let k = Math.max(from, start); k < Math.min(to, end); k++) cut.add(k);
     };
-    for (const pair of pairs) cutPartial(pair.open[0], pair.close[1], [pair.open, pair.close]);
-    for (const [open, close] of scanned.brackets) {
-        cutPartial(open, close + 1, [
-            [open, open + 1],
-            [close, close + 1],
-        ]);
-    }
-    for (const link of scanned.links) {
-        // A selection inside the link's text is fine as it is.
-        if (start >= link.textStart && end <= link.textEnd) continue;
-        cutPartial(link.start, link.end, [
-            [link.start, link.textStart],
-            [link.textEnd, link.end],
-        ]);
+    const cutPartial = ({ open, close }: Pick<DelimiterPair, "open" | "close">) => {
+        const overlaps = open[0] < end && close[1] > start;
+        if (!overlaps || (start <= open[0] && close[1] <= end)) return;
+        leaveOut(...open);
+        leaveOut(...close);
+    };
+    wrappers.forEach(cutPartial);
+    for (const [open, close] of brackets) cutPartial({ open: [open, open + 1], close: [close, close + 1] });
+    for (const [a, b] of atoms) if (/\S==/.test(line.slice(a, b))) leaveOut(a, b);
+    for (const link of links) {
+        if (!line.slice(link.textEnd, link.end).includes("==")) continue;
+        leaveOut(link.start, link.textStart);
+        leaveOut(link.textEnd, link.end);
     }
 
-    let segments: [number, number][] = [];
-    let i = start;
-    while (i < end) {
+    const segments: [number, number][] = [];
+    for (let i = start; i < end; ) {
         if (cut.has(i)) {
             i++;
             continue;
@@ -344,10 +133,13 @@ export function highlightSegments(line: string, start: number, end: number, pair
         // Never start or end inside a construct that has to stay whole: take
         // it in when it lies within the selection, leave it out when it
         // reaches past it.
-        for (const [x, y] of scanned.atoms) {
-            if (x < a && a < y) a = x >= start ? x : y;
-            if (x < b && b < y) b = y <= end ? y : x;
+        for (const [x, y] of atoms) {
+            if (x < a && a < y) a = x >= start && !cut.has(x) ? x : y;
+            if (x < b && b < y) b = y <= end && !cut.has(y - 1) ? y : x;
         }
+        // A marker straight after an address would be part of it, and so would
+        // one after the full stop that follows.
+        for (const address of addresses) if (address.end <= a && a < address.tail) a = Math.min(address.tail, b);
         while (a < b && WHITESPACE.test(line[a])) a++;
         while (b > a && WHITESPACE.test(line[b - 1])) b--;
         if (a < b) segments.push([a, b]);
@@ -359,133 +151,192 @@ export function highlightSegments(line: string, start: number, end: number, pair
     const joined: [number, number][] = [];
     for (const s of segments) {
         const last = joined[joined.length - 1];
-        if (last && s[0] <= last[1]) last[1] = Math.max(last[1], s[1]);
+        if (last && s[0] < last[1]) last[1] = Math.max(last[1], s[1]);
         else joined.push([s[0], s[1]]);
     }
-    segments = joined;
 
     const hasWord = (s: [number, number]) => WORD.test(line.slice(s[0], s[1]));
-    if (segments.some(hasWord)) return segments.filter(hasWord);
-    return segments;
+    return joined.some(hasWord) ? joined.filter(hasWord) : joined;
 }
 
-/**
- * Write `line` with each of `segments` wrapped in `open` and `close`, and
- * `insert`, if any, written at its position. `valid` says whether every pair
- * of the original still pairs with the same partner, and each new pair of
- * markers with its own, read by the rules above.
- */
-export function applySegments(
+/** A line with markers written in it, and where each of its characters is from. */
+interface Written {
+    text: string;
+    /** The position in the original line, or -1 for what was written here. */
+    origin: number[];
+    /** Twice the segment's number for its opening marker, one more for its closing one, else -1. */
+    marker: number[];
+}
+
+/** Write `line` with each of `segments` wrapped in `open` and `==`, and `insert` at its position. */
+function applySegments(
     line: string,
     segments: [number, number][],
     open: string,
-    close: string,
-    insert: { at: number; text: string } | null = null
-): { text: string; valid: boolean; inserted: number[]; origin: number[] } {
-    // Build the output with a map from each output character to the original
-    // character it came from, or to the marker it belongs to. Text inserted at
-    // a position goes before a marker opening there.
-    const events: { at: number; text: string; marker: number }[] = [];
-    if (insert?.text) events.push({ at: insert.at, text: insert.text, marker: -1 });
-    segments.forEach(([a, b], index) => {
-        events.push({ at: a, text: open, marker: index * 2 });
-        events.push({ at: b, text: close, marker: index * 2 + 1 });
-    });
-    events.sort((x, y) => x.at - y.at || (x.marker === -1 ? -1 : y.marker === -1 ? 1 : 0));
-
-    let out = "";
-    const origin: number[] = [];
-    const markerOf: number[] = [];
+    insert: { at: number; text: string } | null,
+    real: Set<number>
+): Written {
+    const written: Written = { text: "", origin: [], marker: [] };
     const push = (text: string, from: number, marker: number) => {
         for (let k = 0; k < text.length; k++) {
-            out += text[k];
-            origin.push(from >= 0 ? from + k : -1);
-            markerOf.push(marker);
+            written.text += text[k];
+            written.origin.push(from >= 0 ? from + k : -1);
+            written.marker.push(marker);
         }
     };
-    let cursor = 0;
-    for (const event of events) {
-        push(line.slice(cursor, event.at), cursor, -1);
-        push(event.text, -1, event.marker);
-        cursor = event.at;
-    }
-    push(line.slice(cursor), cursor, -1);
-    // Where each marker written here starts in the output.
-    const inserted: number[] = [];
-    for (let k = 0; k < out.length; k++) {
-        if (markerOf[k] >= 0 && markerOf[k] !== markerOf[k - 1] && out.startsWith("==", k)) inserted.push(k);
-    }
-    return {
-        text: out,
-        valid: pairsPreserved(line, out, origin, markerOf, segments.length),
-        inserted,
-        origin,
-    };
-}
-
-function pairsPreserved(line: string, out: string, origin: number[], markerOf: number[], count: number): boolean {
-    const before = emphasisPairs(line);
-    const after = emphasisPairs(out);
-    if (after.length !== before.length + count) return false;
-
-    const key = (p: DelimiterPair) => `${p.char}:${p.open[0]}:${p.open[1]}:${p.close[0]}:${p.close[1]}`;
-    const expected = new Set(before.map(key));
-    let markers = 0;
-    for (const pair of after) {
-        const o = [origin[pair.open[0]], origin[pair.open[1] - 1], origin[pair.close[0]], origin[pair.close[1] - 1]];
-        if (o.every((x) => x >= 0)) {
-            const mapped = key({ char: pair.char, open: [o[0], o[1] + 1], close: [o[2], o[3] + 1] });
-            if (!expected.delete(mapped)) return false;
-            continue;
+    // A `=` of the text that would touch a marker reads as part of it.
+    const touching = new Set<number>();
+    const escapes = new Set<number>();
+    for (const m of line.matchAll(/\\[!-/:-@[-`{-~]/g)) if (line[m.index + 1] === "=") escapes.add(m.index);
+    const touch = (k: number, step: number) => {
+        for (; line[k] === "=" && !real.has(k); k += step) {
+            touching.add(k);
+            if (escapes.has(k - 1)) return;
         }
-        // A new pair must be one of the markers written here, opener with its
-        // own closer.
-        const m = markerOf[pair.open[0]];
-        if (pair.char !== "=" || m < 0 || m % 2 !== 0 || markerOf[pair.open[1] - 1] !== m) return false;
-        if (markerOf[pair.close[0]] !== m + 1 || markerOf[pair.close[1] - 1] !== m + 1) return false;
-        markers++;
+    };
+    for (const [a, b] of segments) {
+        touch(a - 1, -1);
+        if (line.startsWith("==", a)) touch(a, 1);
+        touch(b - 1, -1);
     }
-    return expected.size === 0 && markers === count;
+    for (let k = 0; k <= line.length; k++) {
+        segments.forEach(([, b], index) => {
+            if (b === k) push("==", -1, index * 2 + 1);
+        });
+        if (insert?.text && insert.at === k) push(insert.text, -1, -1);
+        segments.forEach(([a], index) => {
+            if (a === k) push(open, -1, index * 2);
+        });
+        if (k === line.length) break;
+        if (line[k] === REMOVED) continue;
+        if (escapes.has(k) && touching.has(k + 1)) continue;
+        if (touching.has(k)) push("&#61;", -1, -1);
+        else push(line[k], k, -1);
+    }
+    return written;
 }
 
 /**
  * Escape any `==` already in the line that would pair with a marker written
  * here. A `==` with no partner is plain text, but Obsidian pairs it with the
  * next marker it can: `a ==b == c and ==more==` highlights from `b` to
- * `more`. `\==` reads the same and cannot pair. A highlight that was already
- * in the line is never touched.
+ * `more`. `\=\=` reads the same and cannot pair; `\==` could still close a
+ * highlight. A highlight that was already in the line is never touched.
  */
-function protectMarkers(line: string, result: { text: string; inserted: number[]; origin: number[] }): string {
-    const real = new Set(highlightMarkerPairs(line).flatMap((pair) => [pair.open, pair.close]));
-    let text = result.text;
-    let inserted = new Set(result.inserted);
-    const origin = [...result.origin];
-    for (let guard = 0; guard < 20; guard++) {
-        const mixed = highlightMarkerPairs(text).find((pair) => inserted.has(pair.open) !== inserted.has(pair.close));
+function protectMarkers(line: string, written: Written, real: Set<number>, context: InlineContext): void {
+    const splice = (at: number, length: number, text: string) => {
+        written.text = written.text.slice(0, at) + text + written.text.slice(at + length);
+        const none = Array.from(text, () => -1);
+        written.origin.splice(at, length, ...none);
+        written.marker.splice(at, length, ...none);
+    };
+    for (let guard = 0; guard < 50; guard++) {
+        const own = (k: number) => written.marker[k] >= 0;
+        const mixed = highlightMarkerPairs(written.text).find((pair) => own(pair.open) !== own(pair.close));
         if (!mixed) break;
-        const stray = inserted.has(mixed.open) ? mixed.close : mixed.open;
-        if (origin[stray] < 0 || real.has(origin[stray])) break;
-        text = `${text.slice(0, stray)}\\${text.slice(stray)}`;
-        origin.splice(stray, 0, -1);
-        inserted = new Set([...inserted].map((k) => (k >= stray ? k + 1 : k)));
+        const stray = own(mixed.open) ? mixed.close : mixed.open;
+        if (written.origin[stray] < 0 || real.has(written.origin[stray])) break;
+        const slashes = written.text.slice(0, stray).match(/\\*$/)?.[0].length ?? 0;
+        if (slashes % 2) splice(stray - 1, 3, "\\=\\=");
+        else splice(stray, 2, "\\=\\=");
     }
-    return text;
+    // The `_` of `snake_case_name` cannot close before a letter, but it can
+    // before a marker.
+    const { key, pairs } = pairsOf(line, context);
+    const paired = new Set(pairs.flatMap(({ open, close }) => [...range(...open), ...range(...close)]));
+    for (let guard = 0; guard < 50; guard++) {
+        const wrong = pairsOf(written.text, contextOf(written, context)).pairs.find(
+            (pair) =>
+                pair.char !== "=" &&
+                !pairs.some((own) => key(own) === key(pair, written.origin)) &&
+                written.origin[pair.open[0]] >= 0
+        );
+        if (!wrong) break;
+        const [a, b] = wrong.close;
+        const [c, d] = wrong.open;
+        // Of the two, one may still belong to a pair of the text.
+        const strays = [...range(a, b).reverse(), ...range(c, d).reverse()].filter(
+            (k) => !paired.has(written.origin[k])
+        );
+        if (!strays.length) break;
+        for (const k of strays) {
+            written.text = `${written.text.slice(0, k)}\\${written.text.slice(k)}`;
+            written.origin.splice(k, 0, -1);
+            written.marker.splice(k, 0, -1);
+        }
+    }
+}
+
+const range = (from: number, to: number) => Array.from({ length: to - from }, (_, k) => from + k);
+
+/** The context of a line, for the line as written. */
+function contextOf({ origin }: Written, context: InlineContext): InlineContext {
+    const paired = new Set<number>();
+    if (context.paired) origin.forEach((from, k) => context.paired?.has(from) && paired.add(k));
+    return { ...context, paired };
+}
+
+/** The pairs of `text`, and a key that tells one by where it stands, in the original given an `origin`. */
+function pairsOf(text: string, context: InlineContext) {
+    const key = ({ char, open, close }: DelimiterPair, origin?: number[]) =>
+        origin ? `${char}:${origin[open[0]]}:${origin[close[0]]}` : `${char}:${open[0]}:${close[0]}`;
+    return { key, pairs: emphasisPairs(text, context) };
+}
+
+/**
+ * Whether every pair of the original still pairs with the same partner, and
+ * each new pair of markers with its own.
+ */
+function pairsPreserved(line: string, written: Written, count: number, context: InlineContext): boolean {
+    const { text, origin, marker } = written;
+    const { key, pairs } = pairsOf(line, context);
+    const expected = new Set(pairs.map((pair) => key(pair)));
+    let markers = 0;
+    for (const pair of emphasisPairs(text, contextOf(written, context))) {
+        const m = marker[pair.open[0]];
+        if (m >= 0) {
+            if (pair.char !== "=" || m % 2 !== 0 || marker[pair.close[0]] !== m + 1) return false;
+            markers++;
+        } else if (!expected.delete(key(pair, origin))) return false;
+    }
+    return expected.size === 0 && markers === count;
+}
+
+/**
+ * Where a tag for the highlight starting at `start` can stand: there, unless a
+ * letter or a bracket comes straight before, after which Obsidian reads no tag.
+ * Then it goes before the word. A tag within a link would break the link.
+ */
+export function tagPosition(line: string, start: number, context: InlineContext): number {
+    const { atoms, wrappers, links, addresses } = structure(line, context);
+    let at = start;
+    while (at > 0) {
+        const around =
+            links.find((link) => link.start < at && at < link.end)?.start ??
+            atoms.find(([a, b]) => a < at && at < b)?.[0];
+        if (around !== undefined) at = around;
+        else if (
+            /\s/.test(line[at - 1]) ||
+            wrappers.some(({ char, open, close }) => (char !== "=" && open[1] === at) || close[1] === at) ||
+            // After an address, or another tag, it would be part of it.
+            atoms.some(([a, b]) => b === at && line[a] !== "#" && !addresses.some((address) => address.end === b))
+        ) {
+            break;
+        } else at--;
+    }
+    return at;
 }
 
 /**
  * Highlight `[start, end)` of `line`, with `insert` (a tag) written at
- * `start`. Returns the whole line rewritten.
+ * `start`. Returns the whole line rewritten; as it was when nothing in the
+ * stretch can be highlighted.
  *
  * The highlight is split around anything that pairs outside the selection.
- * The whole stretch is wrapped instead, as earlier versions did, where the
- * split would still change how the line renders, where the line holds a
- * delimiter without a partner, or where `whole` is set: an edge of the
- * selection is an existing highlight's marker, just removed, and a new one has
- * to go back exactly there or the text on either side would run together.
- *
- * `crossLine` holds the delimiters of the line whose partner is on another
+ * `context.paired` holds the delimiters of the line whose partner is on another
  * line of the same paragraph — an italic poem spanning its lines. They stay
- * outside the highlight, so the span still pairs.
+ * outside the highlight, so the span still pairs. A tag goes no later than
+ * `tagBefore`.
  */
 export function highlightInLine(
     line: string,
@@ -493,29 +344,38 @@ export function highlightInLine(
     end: number,
     open: string,
     insert: string,
-    whole = false,
-    crossLine: number[] = []
+    context: InlineContext = {},
+    tagBefore = Infinity
 ): string {
-    const outside = new Set(crossLine);
-    while (start < end && (outside.has(start) || WHITESPACE.test(line[start]))) start++;
-    while (end > start && (outside.has(end - 1) || WHITESPACE.test(line[end - 1]))) end--;
-    if (start >= end) return line;
-    // The tag goes where the selection starts, but never inside an escape or
-    // a code span, where it would be read as part of it.
-    let at = start;
-    for (const [x, y] of scan(line).atoms) if (x < at && at < y && y <= end) at = y;
-    const tag = insert ? { at, text: insert } : null;
-    const wrapAll = () => applySegments(line, [[start, end]], open, "==", tag);
-    const chosen = (() => {
-        // Where Obsidian's pairing cannot be known, write what earlier
-        // versions wrote rather than guess.
-        if (whole || hasUnpairedDelimiter(line, crossLine)) return wrapAll();
-        const segments = highlightSegments(line, start, end, crossLine);
-        if (segments.length === 0) return wrapAll();
-        const split = applySegments(line, segments, open, "==", tag);
-        if (split.valid) return split;
-        const fallback = wrapAll();
-        return fallback.valid ? fallback : split;
-    })();
-    return protectMarkers(line, chosen);
+    while (start < end && WHITESPACE.test(line[start])) start++;
+    while (end > start && WHITESPACE.test(line[end - 1])) end--;
+    const segments = highlightSegments(line, start, end, context);
+    if (!segments.length) return line;
+    const tag = insert ? { at: tagPosition(line, Math.min(segments[0][0], tagBefore), context), text: insert } : null;
+    const real = new Set(highlightMarkerPairs(line).flatMap(({ open: a, close: b }) => [a, a + 1, b, b + 1]));
+    const write = (parts: [number, number][]) => {
+        const written = applySegments(line, parts, open, tag, real);
+        protectMarkers(line, written, real, context);
+        return { text: written.text, valid: pairsPreserved(line, written, parts.length, context) };
+    };
+    const split = write(segments);
+    if (split.valid) return split.text;
+    // Joining two highlights can make a delimiter of what was none: `_a_` and
+    // `b` side by side, once the marker between them is gone.
+    const apart = segments.flatMap(([a, b]) => {
+        const parts: [number, number][] = [];
+        let from = a;
+        for (let k = a; k <= b; k++) {
+            if (k < b && line[k] !== REMOVED) continue;
+            if (line.slice(from, k).trim()) parts.push([from, k]);
+            from = k + 1;
+        }
+        return parts;
+    });
+    const joined = apart.length > segments.length ? write(apart) : split;
+    if (joined.valid) return joined.text;
+    // Half of what goes on over another line is never taken in.
+    if (range(start, end).some((k) => context.paired?.has(k))) return split.text;
+    const whole = write([[start, end]]);
+    return whole.valid ? whole.text : split.text;
 }

@@ -24,6 +24,321 @@ var __copyProps = (to, from, except, desc) => {
 };
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
+// src/utils/inlineParser.ts
+function destinationEnd(text, open) {
+  var _a, _b;
+  const gap = (from) => {
+    var _a2, _b2;
+    const space = (_b2 = (_a2 = text.slice(from).match(/^\s*/)) == null ? void 0 : _a2[0]) != null ? _b2 : "";
+    return /\n[ \t]*\n/.test(space) ? -1 : from + space.length;
+  };
+  let k = gap(open + 1);
+  if (k < 0) return -1;
+  if (text[k] === "<") {
+    const own = (_a = text.slice(k).match(/^<(?:[^<>\\\n]|\\.)*>/)) == null ? void 0 : _a[0];
+    if (!own) return -1;
+    k += own.length;
+  } else {
+    for (let depth = 0; k < text.length && !/\s/.test(text[k]); k++) {
+      if (text[k] === "\\") k++;
+      else if (text[k] === "(") depth++;
+      else if (text[k] === ")" && --depth < 0) return k + 1;
+    }
+  }
+  const after = gap(k);
+  if (after < 0) return -1;
+  if (text[after] === ")") return after + 1;
+  if (after === k) return -1;
+  const title = (_b = text.slice(after).match(/^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\))\s*\)/)) == null ? void 0 : _b[0];
+  return title && !/\n[ \t]*\n/.test(title) ? after + title.length : -1;
+}
+function codeSpanEnd(text, at) {
+  var _a, _b;
+  const run = (_b = (_a = text.slice(at).match(/^`+/)) == null ? void 0 : _a[0].length) != null ? _b : 0;
+  for (const match of text.slice(at + run).matchAll(/`+|\n[ \t>]*\n/g)) {
+    if (match[0][0] !== "`") return -1;
+    if (match[0].length === run) return at + run + match.index + run;
+  }
+  return -1;
+}
+function scan(text, context = {}) {
+  var _a;
+  const limits = /* @__PURE__ */ new Map();
+  for (let guard = 0; ; guard++) {
+    const scanned = scanOnce(text, context, limits);
+    const inside = scanned.addresses.filter(({ start, tail }) => /[*_~=]/.test(text.slice(start, tail)));
+    if (!inside.length || guard === 5) return scanned;
+    const pairs = emphasisPairs(text, context, scanned);
+    let changed = false;
+    for (const { start, tail } of inside) {
+      for (const { open, close } of pairs) {
+        if (open[1] > start || close[0] <= start || close[0] >= tail) continue;
+        if (((_a = limits.get(start)) != null ? _a : tail + 1) <= close[0]) continue;
+        limits.set(start, close[0]);
+        changed = true;
+      }
+    }
+    if (!changed) return scanned;
+  }
+}
+function bareAddresses(text, taken, limits) {
+  var _a, _b, _c, _d, _e, _f, _g;
+  const out = [];
+  const found = [...text.matchAll(/(?:https?:\/\/[A-Za-z0-9-]+|www\.[A-Za-z0-9-]+)(?:\.[A-Za-z0-9-]+)+/g)];
+  if (!found.length) return out;
+  const closing = /* @__PURE__ */ new Map();
+  const destinations = [];
+  const stack = [];
+  for (let k = 0; k < text.length; k++) {
+    if (taken(k)) continue;
+    if (text[k] === "\n" && /^[ \t>]*(?:\n|$)/.test(text.slice(k + 1))) stack.length = 0;
+    else if (text[k] === "[") stack.push(k);
+    else if (text[k] === "]") {
+      const open = stack.pop();
+      if (open === void 0) continue;
+      closing.set(open, k);
+      const end = text[k + 1] === "(" ? destinationEnd(text, k + 1) : -1;
+      if (end > 0) {
+        destinations.push([k + 1, end - 1]);
+        k = end - 1;
+      }
+    }
+  }
+  let from = 0;
+  for (const match of found) {
+    const start = match.index;
+    if (start < from || taken(start)) continue;
+    const destination = destinations.find(([a, b]) => a < start && start < b);
+    const around = [...closing].filter(([a, b]) => a < start && start < b).sort((x, y) => y[0] - x[0])[0];
+    const own = around ? text.slice(around[0] + 1, around[1]) : "";
+    if (!destination && around && text[around[0] - 1] !== "^" && !own.includes("[")) continue;
+    const limit = Math.min((_a = limits.get(start)) != null ? _a : text.length, (_c = (_b = destination == null ? void 0 : destination[1]) != null ? _b : around == null ? void 0 : around[1]) != null ? _c : text.length);
+    const tail = start + ((_e = (_d = text.slice(start, limit).match(/^[^\s<|\ue010]*/)) == null ? void 0 : _d[0].length) != null ? _e : 0);
+    let end = tail;
+    for (; ; ) {
+      const address = text.slice(start, end);
+      const loose = (_g = (_f = address.match(/(?:[?!.,:;*_~]|&\w+;)+$/)) == null ? void 0 : _f[0].length) != null ? _g : 0;
+      const count2 = (char) => address.split(char).length;
+      if (loose) end -= loose;
+      else if (address.endsWith(")") && count2(")") > count2("(")) end--;
+      else break;
+    }
+    out.push({ start, end, tail });
+    from = tail;
+  }
+  return out;
+}
+function scanOnce(text, context, limits) {
+  const n = text.length;
+  const taken = new Uint8Array(n);
+  const atoms = [];
+  const atom = (from, to) => {
+    taken.fill(1, from, to);
+    atoms.push([from, Math.min(to, n)]);
+  };
+  for (let i = 0; i < n; ) {
+    if (text[i] === "\\" && i + 1 < n && ESCAPABLE.test(text[i + 1])) {
+      atom(i, i + 2);
+      i += 2;
+    } else if (text[i] === "`") {
+      const end = codeSpanEnd(text, i);
+      if (end > 0) {
+        atom(i, end);
+        i = end;
+      } else while (text[i] === "`") i++;
+    } else i++;
+  }
+  const mark = (pattern, group = 0) => {
+    for (const m of text.matchAll(pattern)) {
+      const start = m.index + (group ? m[0].indexOf(m[group]) : 0);
+      if (!taken[start]) atom(start, start + m[group].length);
+    }
+  };
+  mark(/!?\[\[(?:[^\]\n]|\](?!\]))*\]\]/g);
+  mark(/%%[\s\S]*?%%/g);
+  mark(/<!--[\s\S]*?-->/g);
+  for (const m of text.matchAll(/!\[[^\]\n]*\]\(/g)) {
+    const end = taken[m.index] ? -1 : destinationEnd(text, m.index + m[0].length - 1);
+    if (end > 0) atom(m.index, end);
+  }
+  mark(/<(?:https?:\/\/|mailto:)[^>\s]+>|<[^\s<>@]+@[^\s<>]+>/g);
+  const elements = [];
+  const openTags = [];
+  for (const m of text.matchAll(/<(\/?)([A-Za-z][\w-]*)(?:\s[^<>]*)?>/g)) {
+    if (taken[m.index]) continue;
+    const end = m.index + m[0].length;
+    const name = m[2].toLowerCase();
+    atom(m.index, end);
+    if (VOID_ELEMENTS.test(name) || m[0].endsWith("/>")) continue;
+    if (!m[1]) {
+      openTags.push({ name, start: m.index, end });
+      continue;
+    }
+    const at = openTags.map((tag2) => tag2.name).lastIndexOf(name);
+    if (at < 0) continue;
+    const [tag] = openTags.splice(at);
+    elements.push({ start: tag.start, textStart: tag.end, textEnd: m.index, end });
+  }
+  const addresses = bareAddresses(text, (k) => taken[k] === 1, limits);
+  for (const { start, end } of addresses) {
+    for (let k = atoms.length - 1; k >= 0; k--) {
+      const [a, b] = atoms[k];
+      if (a < start || a >= end) continue;
+      taken.fill(0, a, b);
+      atoms.splice(k, 1);
+    }
+    atom(start, end);
+  }
+  for (const m of text.matchAll(/\^?\[\^[^\]\s]+\]/g)) {
+    if (m[0][0] === "[" && !taken[m.index]) atom(m.index, m.index + m[0].length);
+  }
+  mark(/\$\$[^$]+\$\$/g);
+  mark(/\$(?=\S)[^$\n]*\S\$(?!\d)|\$\S\$(?!\d)/g);
+  mark(/\s\^[A-Za-z0-9-]+$/g);
+  const links = [];
+  const notes = [];
+  const brackets = [];
+  const stack = [];
+  const defined = (name) => {
+    var _a, _b;
+    return (_b = (_a = context.references) == null ? void 0 : _a.has(referenceName(name))) != null ? _b : false;
+  };
+  for (let k = 0; k < n; k++) {
+    if (taken[k]) continue;
+    if (text[k] === "\n" && /^[ \t>]*(?:\n|$)/.test(text.slice(k + 1))) stack.length = 0;
+    else if (text[k] === "[") stack.push(k);
+    if (text[k] !== "]") continue;
+    const open = stack.pop();
+    if (open === void 0) continue;
+    if (text[open - 1] === "^" && !taken[open - 1]) {
+      notes.push({ start: open - 1, textStart: open + 1, textEnd: k, end: k + 1 });
+      continue;
+    }
+    const note = text[k + 1] === "[" && text[k + 2] === "^" ? atoms.findIndex(([a]) => a === k + 1) : -1;
+    if (note >= 0) {
+      const [[a, b]] = atoms.splice(note, 1);
+      brackets.push([open, k], [a, b - 1]);
+      k = b - 1;
+      continue;
+    }
+    const link = (end2) => {
+      links.push({ start: open, textStart: open + 1, textEnd: k, end: end2 });
+      taken.fill(1, k, end2);
+      atoms.push([k, end2]);
+    };
+    const end = text[k + 1] === "(" ? destinationEnd(text, k + 1) : -1;
+    const reference = text.slice(k + 1).match(/^\[([^\]\n]*)\]/);
+    if (end > 0) link(end);
+    else if ((reference == null ? void 0 : reference[1]) && defined(reference[1])) link(k + 1 + reference[0].length);
+    else if (defined(text.slice(open + 1, k))) atom(open, k + 1 + (reference && !reference[1] ? 2 : 0));
+    else brackets.push([open, k]);
+  }
+  const readsTag = (at) => {
+    var _a;
+    const before = text.slice(Math.max(0, at - 4), at);
+    if (!before || /\s$/.test(before) || taken[at - 1]) return true;
+    if ([...links, ...notes].some((own) => own.textStart === at)) return true;
+    if (/==\p{Extended_Pictographic}$/u.test(before)) return true;
+    const delimiter = (_a = before.match(/(?:\*\*|==|~~|\*|_)$/)) == null ? void 0 : _a[0];
+    return !!delimiter && (text.includes(delimiter, at) || text.slice(0, at - delimiter.length).includes(delimiter));
+  };
+  for (const m of text.matchAll(/#[\p{L}\p{N}_/-]*[\p{L}_/-][\p{L}\p{N}_/-]*/gu)) {
+    if (!taken[m.index] && readsTag(m.index)) atom(m.index, m.index + m[0].length);
+  }
+  return { atoms, links, elements, notes, brackets, addresses };
+}
+function needsSpaceBefore(text, at, context = {}) {
+  var _a;
+  const { addresses, brackets, links } = scan(text, context);
+  if (addresses.some(({ start, tail }) => start < at && at <= tail)) return true;
+  if (/(?:https?:\/\/|www\.)[^\s<>|()[\]`]*$/.test(text.slice(0, at))) return true;
+  if (brackets.some(([, close]) => close + 1 === at)) return true;
+  const name = text.slice(0, at).match(/\[([^[\]\n]+)\]$/);
+  return !!name && !links.some(({ end }) => end === at) && !!((_a = context.references) == null ? void 0 : _a.has(referenceName(name[1])));
+}
+function closerOf(text, char, size, at, end) {
+  const from = at + size;
+  if (char === "=" || char === "~") {
+    if (from >= end || blank(text[from]) || text.startsWith(char + char, from)) return -1;
+    for (let k = from + 1; k + 1 < end; k++) {
+      if (text[k] === char && text[k + 1] === char && !blank(text[k - 1])) return k;
+    }
+    return -1;
+  }
+  if (size === 2) {
+    for (let k = from; k + 1 < end; k++) {
+      if (text[k] === char && text[k + 1] === char && (k + 2 >= end || text[k + 2] !== char)) {
+        return text.slice(from, k).trim() ? k : -1;
+      }
+      if (text[k] === "\\") k++;
+    }
+    return -1;
+  }
+  for (let k = from; k < end; k++) {
+    if (text[k] === char) {
+      if (k + 1 < end && text[k + 1] === char) {
+        k++;
+        if (k + 1 < end && text[k + 1] === char && text[k + 2] !== char) return -1;
+        continue;
+      }
+      if (!text.slice(from, k).trim()) return -1;
+      if (char === "_" && k + 1 < end && /[\p{L}\p{N}]/u.test(text[k + 1])) continue;
+      return k;
+    }
+    if (text[k] === "\\") k++;
+  }
+  return -1;
+}
+function emphasisPairs(text, context = {}, scanned = scan(text, context)) {
+  var _a;
+  const pairs = [];
+  const jumps = /* @__PURE__ */ new Map();
+  for (const [a, b] of scanned.atoms) jumps.set(a, Math.max(b, (_a = jumps.get(a)) != null ? _a : 0));
+  const wrappers = /* @__PURE__ */ new Map();
+  for (const wrapper of [...scanned.links, ...scanned.notes]) wrappers.set(wrapper.start, wrapper);
+  const read2 = (start, end) => {
+    var _a2, _b;
+    for (let i = start; i < end; ) {
+      const wrapper = wrappers.get(i);
+      if (wrapper && wrapper.end <= end) {
+        read2(wrapper.textStart, wrapper.textEnd);
+        i = wrapper.end;
+        continue;
+      }
+      const jump = jumps.get(i);
+      if (jump !== void 0 && jump <= end) {
+        i = jump;
+        continue;
+      }
+      const char = text[i];
+      let step = 1;
+      if ("*_~=".includes(char) && !((_a2 = context.paired) == null ? void 0 : _a2.has(i))) {
+        for (const size of char === "=" || char === "~" ? [2] : [2, 1]) {
+          if (size === 2 && (text[i + 1] !== char || i + 2 > end)) continue;
+          const close = closerOf(text, char, size, i, end);
+          if (close < 0 || ((_b = context.paired) == null ? void 0 : _b.has(close))) continue;
+          pairs.push({ char, open: [i, i + size], close: [close, close + size] });
+          read2(i + size, close);
+          step = close + size - i;
+          break;
+        }
+      }
+      i += step;
+    }
+  };
+  read2(0, text.length);
+  return pairs.sort((x, y) => x.close[0] - y.close[0]);
+}
+var ESCAPABLE, VOID_ELEMENTS, blank, referenceName;
+var init_inlineParser = __esm({
+  "src/utils/inlineParser.ts"() {
+    ESCAPABLE = /[!-/:-@[-`{-~]/;
+    VOID_ELEMENTS = /^(?:area|br|col|embed|hr|img|input|link|meta|source|track|wbr)$/i;
+    blank = (char) => char === void 0 || /\s/.test(char);
+    referenceName = (name) => name.trim().replace(/\s+/g, " ").toLowerCase();
+  }
+});
+
 // src/utils/colors.ts
 function isHighlightColor(value) {
   return typeof value === "string" && HIGHLIGHT_COLORS.includes(value);
@@ -76,32 +391,11 @@ function literalCharacters(text) {
   return masked;
 }
 function highlightMarkerPairs(text) {
-  const masked = literalCharacters(text);
-  const isMarker = (k) => text[k] === "=" && text[k + 1] === "=" && !masked[k] && !masked[k + 1];
-  const pairs = [];
-  let i = 0;
-  while (i < text.length - 1) {
-    if (!isMarker(i) || i + 2 >= text.length || /\s/.test(text[i + 2])) {
-      i++;
-      continue;
-    }
-    let close = -1;
-    for (let j = i + 3; j < text.length - 1; j++) {
-      if (text[j] === "\n") break;
-      if (isMarker(j) && !/\s/.test(text[j - 1])) {
-        close = j;
-        break;
-      }
-    }
-    if (close === -1) {
-      i++;
-      continue;
-    }
-    const colour = colorAt(text, i + 2);
-    pairs.push({ open: i, openEnd: i + 2 + colour.length, close, color: colour.color });
-    i = close + 2;
-  }
-  return pairs;
+  if (!text.includes("==")) return [];
+  return emphasisPairs(text).filter((pair) => pair.char === "=").map(({ open, close }) => {
+    const colour = colorAt(text, open[1]);
+    return { open: open[0], openEnd: open[1] + colour.length, close: close[0], color: colour.color };
+  });
 }
 function stripHighlightMarkers(text) {
   let out = "";
@@ -155,6 +449,7 @@ function nearestHighlightColor(value) {
 var HIGHLIGHT_COLORS, COLOR_EMOJI, EMOJI_COLOR, COLOR_LABELS, CSS_COLOR_NAMES;
 var init_colors = __esm({
   "src/utils/colors.ts"() {
+    init_inlineParser();
     HIGHLIGHT_COLORS = ["red", "orange", "yellow", "green", "blue", "purple"];
     COLOR_EMOJI = {
       red: "\u{1F534}",
@@ -206,6 +501,453 @@ var init_colors = __esm({
       magenta: "purple",
       fuchsia: "purple"
     };
+  }
+});
+
+// src/utils/visibleSource.ts
+function isSeen(char) {
+  return !UNSEEN.test(char);
+}
+function decodeEntity(entity) {
+  var _a;
+  let decoded = entities.get(entity);
+  if (decoded === void 0) {
+    const text = (_a = new DOMParser().parseFromString(entity, "text/html").documentElement.textContent) != null ? _a : "";
+    decoded = text === entity ? null : text;
+    entities.set(entity, decoded);
+  }
+  return decoded;
+}
+function readLines(raw) {
+  var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n, _o, _p;
+  const lines = [];
+  const blocks = [];
+  const titles = /* @__PURE__ */ new Map();
+  const names = [];
+  const texts = [];
+  for (let start = 0; start <= raw.length; ) {
+    const next = raw.indexOf("\n", start);
+    const end = next < 0 ? raw.length : next;
+    const text = raw.slice(start, end).replace(/\r$/, "");
+    texts.push(text);
+    lines.push({ start, end: start + text.length, text: false, content: start, opens: true, row: false });
+    if (next < 0) break;
+    start = next + 1;
+  }
+  let run = null;
+  const add = (line, kind) => {
+    if ((run == null ? void 0 : run.kind) !== kind || kind === "text" && run.lines[run.lines.length - 1].row !== line.row) {
+      run = { lines: [], kind };
+      blocks.push(run);
+    }
+    run.lines.push(line);
+  };
+  const closing = (from, mark) => {
+    for (let k = from; k < texts.length; k++) if (texts[k].includes(mark)) return k;
+    return -1;
+  };
+  let i = 0;
+  if (texts[0] === "---") {
+    const end = texts.findIndex((text, k) => k > 0 && /^---[ \t]*$/.test(text));
+    if (end > 0) i = end + 1;
+  }
+  let indent = 0;
+  let afterBlank = true;
+  let table = false;
+  let quoteDepth = 0;
+  for (; i < texts.length; i++) {
+    const line = lines[i];
+    const quote = (_b = (_a = texts[i].match(QUOTE)) == null ? void 0 : _a[0]) != null ? _b : "";
+    const text = texts[i].slice(quote.length);
+    const at = line.start + quote.length;
+    const depth = count(quote, ">");
+    line.content = at;
+    if (!text.trim()) {
+      run = null;
+      table = false;
+      afterBlank = true;
+      quoteDepth = depth;
+      continue;
+    }
+    const fence = (_c = text.match(OPENING_FENCE)) == null ? void 0 : _c[1];
+    if (fence) {
+      run = null;
+      let k = i + 1;
+      for (; k < texts.length; k++) {
+        const inner = (_e = (_d = texts[k].match(QUOTE)) == null ? void 0 : _d[0]) != null ? _e : "";
+        if (depth && !inner) break;
+        const own = depth ? texts[k].slice(inner.length) : texts[k];
+        const mark = (_g = (_f = own.match(FENCE)) == null ? void 0 : _f[1]) != null ? _g : "";
+        if (mark[0] === fence[0] && mark.length >= fence.length && !own.trim().slice(mark.length)) break;
+        lines[k].content = lines[k].start + (depth ? inner.length : 0);
+        add(lines[k], "code");
+      }
+      i = k < texts.length && depth && !QUOTE.test(texts[k]) ? k - 1 : k;
+      run = null;
+      afterBlank = true;
+      continue;
+    }
+    const paragraph = !afterBlank && depth <= quoteDepth && ((_h = lines[i - 1]) == null ? void 0 : _h.text) && !table;
+    const code = width((_j = (_i = text.match(/^[ \t]*/)) == null ? void 0 : _i[0]) != null ? _j : "") >= indent + 4;
+    if (code && !paragraph && !LIST_MARK.test(text)) {
+      add(line, "code");
+      continue;
+    }
+    if (/^[ \t]*\$\$/.test(text) && count(text, "$$") % 2 === 1) {
+      const end = closing(i + 1, "$$");
+      if (end > 0) {
+        run = null;
+        for (let k = i; k <= end; k++) add(lines[k], "math");
+        run = null;
+        i = end;
+        afterBlank = true;
+        continue;
+      }
+    }
+    const comment = /^[ \t]*%%/.test(text) && count(text, "%%") % 2 === 1 ? "%%" : /^[ \t]*<!--/.test(text) ? "-->" : "";
+    const commentEnd = comment ? closing(comment === "%%" ? i + 1 : i, comment) : -1;
+    if (commentEnd > i) {
+      run = null;
+      i = commentEnd;
+      afterBlank = true;
+      continue;
+    }
+    const name = paragraph ? null : text.match(REFERENCE);
+    if (name) {
+      names.push(name[1]);
+      run = null;
+      continue;
+    }
+    if (HTML_BLOCK.test(text) || HTML_ALONE.test(text) && !paragraph) {
+      run = null;
+      for (; i < texts.length && texts[i].trim(); i++) add(lines[i], "html");
+      i--;
+      run = null;
+      afterBlank = false;
+      continue;
+    }
+    const previous = lines[i - 1];
+    const header = paragraph && !!(previous == null ? void 0 : previous.text) && (previous.opens || CALLOUT.test((_l = (_k = texts[i - 2]) == null ? void 0 : _k.replace(QUOTE, "")) != null ? _l : ""));
+    if (!table && header && text.includes("|") && TABLE_RULE.test(text) && texts[i - 1].includes("|")) {
+      table = true;
+      previous.row = true;
+      const own = run;
+      if (own && own.lines.length > 1) {
+        own.lines.pop();
+        run = null;
+        add(previous, "text");
+      }
+      continue;
+    }
+    if (table && text.includes("|")) {
+      line.text = true;
+      line.row = true;
+      add(line, "text");
+      continue;
+    }
+    table = false;
+    if (RULE.test(text) || paragraph && UNDERLINE.test(text)) {
+      run = null;
+      afterBlank = true;
+      continue;
+    }
+    const callout = depth ? text.match(CALLOUT) : null;
+    const prefix = (_n = (_m = callout != null ? callout : text.match(PREFIX)) == null ? void 0 : _m[0]) != null ? _n : "";
+    if (callout && callout[0].length === text.length) {
+      const kind = callout[1].trim().replace(/-/g, " ").toLowerCase();
+      titles.set(line.end, kind.charAt(0).toUpperCase() + kind.slice(1));
+    }
+    line.text = true;
+    line.content = at + prefix.length;
+    line.opens = !paragraph || !!prefix.trim() || depth !== quoteDepth;
+    if (LIST_MARK.test(text)) indent = width((_p = (_o = prefix.match(LIST_MARK)) == null ? void 0 : _o[0]) != null ? _p : "");
+    else if (/^[ \t]*\[\^[^\]\s]+\]:/.test(text)) indent = 4;
+    else if (afterBlank && !/^[ \t]/.test(text)) indent = 0;
+    if (line.opens) run = null;
+    add(line, "text");
+    const heading = !callout && prefix.endsWith("#");
+    if (heading) line.end = line.start + texts[i].replace(/[ \t]+#+[ \t]*$/, "").length;
+    afterBlank = heading || callout !== null;
+    if (afterBlank) run = null;
+    quoteDepth = depth;
+  }
+  return { lines, blocks, titles, names };
+}
+function readInline(raw, from, to, lines, references, out, inlineNotes) {
+  var _a, _b, _c, _d, _e;
+  const text = raw.slice(from, to);
+  const hidden = new Uint8Array(text.length);
+  const literal = new Uint8Array(text.length);
+  const shownAs = /* @__PURE__ */ new Map();
+  const standing = /* @__PURE__ */ new Map();
+  const hide = (a, b) => hidden.fill(1, Math.max(0, a), Math.max(0, b));
+  const stand = (char, start, end) => {
+    standing.set(start, { char, end });
+    hide(start, end);
+  };
+  let previousEnd = 0;
+  for (const line of lines) {
+    hide(previousEnd, line.content - from);
+    previousEnd = line.end - from;
+  }
+  hide(previousEnd, text.length);
+  const found = scan(text, { references });
+  for (const [a, b] of found.atoms) {
+    if (hidden[a]) continue;
+    const own = text.slice(a, b);
+    if (own[0] === "\\") {
+      hide(a, a + 1);
+      literal[a + 1] = 1;
+    } else if (own[0] === "`") {
+      const ticks = (_b = (_a = own.match(/^`+/)) == null ? void 0 : _a[0].length) != null ? _b : 0;
+      hide(a, a + ticks);
+      hide(b - ticks, b);
+      literal.fill(1, a + ticks, b - ticks);
+    } else if (own.startsWith("![")) stand(MEDIA_MARK, a, b);
+    else if (own.startsWith("[[")) {
+      const inner = own.slice(2, -2);
+      const bar = inner.indexOf("|");
+      if (bar < 0) {
+        for (const hash of inner.matchAll(/#/g)) {
+          if (hash.index === 0) hide(a + 2, a + 3);
+          else shownAs.set(a + 2 + hash.index, ">");
+        }
+      }
+      hide(a, a + 2 + (bar + 1));
+      hide(b - 2, b);
+      literal.fill(1, a + 2 + (bar + 1), b - 2);
+    } else if (own.startsWith("[^")) stand(FOOTNOTE_MARK, a, b);
+    else if (own[0] === "[") {
+      hide(a, a + 1);
+      hide(a + own.indexOf("]"), b);
+    } else if (own[0] === "$") stand(MATH_MARK, a, b);
+    else if (/^<(?:https?:|mailto:|[^\s<>@/]+@)/.test(own)) {
+      hide(a, a + 1);
+      hide(b - 1, b);
+    } else if (own[0] === "<" || own.startsWith("%%") || /^\s\^/.test(own)) hide(a, b);
+  }
+  for (const link of found.links) {
+    if (hidden[link.start]) continue;
+    hide(link.start, link.textStart);
+    hide(link.textEnd, link.end);
+  }
+  for (const note of found.notes) {
+    if (hidden[note.start]) continue;
+    stand(FOOTNOTE_MARK, note.start, note.end);
+    inlineNotes.push({ start: from + note.textStart, end: from + note.textEnd });
+  }
+  for (const line of lines) {
+    const start = line.content - from;
+    const end = line.end - from;
+    if (text[end - 1] === "\\" && !literal[end - 1] && line !== lines[lines.length - 1]) hide(end - 1, end);
+    for (const pair of highlightMarkerPairs(text.slice(start, end))) {
+      hide(start + pair.open, start + pair.openEnd);
+      hide(start + pair.close, start + pair.close + 2);
+    }
+    if (line.row) {
+      for (let k = start; k < end; k++) if (text[k] === "|" && !literal[k]) hidden[k] = 1;
+    }
+  }
+  const push = (chars, start, end) => {
+    for (const char of chars) if (isSeen(char)) out.push({ char, start: from + start, end: from + end });
+  };
+  for (let k = 0; k < text.length; ) {
+    const mark = standing.get(k);
+    if (mark) {
+      push(mark.char, k, mark.end);
+      k = mark.end;
+      continue;
+    }
+    if (hidden[k]) {
+      k++;
+      continue;
+    }
+    const char = String.fromCodePoint((_c = text.codePointAt(k)) != null ? _c : 0);
+    const last = out[out.length - 1];
+    if (/[\ufe0e\ufe0f\u200d]/.test(char) && (last == null ? void 0 : last.end) === from + k) last.end += char.length;
+    const entity = char === "&" && !literal[k] ? (_d = text.slice(k, k + 34).match(/^&#?\w+;/)) == null ? void 0 : _d[0] : void 0;
+    const decoded = entity ? decodeEntity(entity) : null;
+    if (entity && decoded !== null) {
+      push(decoded, k, k + entity.length);
+      k += entity.length;
+      continue;
+    }
+    push((_e = shownAs.get(k)) != null ? _e : char, k, k + char.length);
+    k += char.length;
+  }
+}
+function read(raw) {
+  var _a;
+  const { lines, blocks, titles, names } = readLines(raw);
+  const references = new Set(names.map(referenceName));
+  const characters = [];
+  const inline = [];
+  const fixed = (text, start, end) => {
+    for (const char of text) if (isSeen(char)) characters.push({ char, start, end, fixed: true });
+  };
+  for (const block of blocks) {
+    const last = block.lines[block.lines.length - 1];
+    if (block.kind === "math") fixed(MATH_MARK, block.lines[0].start, last.end);
+    else if (block.kind === "text") {
+      const from = block.lines[0].start;
+      readInline(raw, from, last.end, block.lines, references, characters, inline);
+      for (const line of block.lines) {
+        const title = titles.get(line.end);
+        if (title) fixed(title, line.end, line.end);
+      }
+    } else {
+      for (const line of block.lines) {
+        const text = raw.slice(line.content, line.end);
+        const tags = block.kind === "html" ? [...text.matchAll(/<[^<>]*>/g)] : [];
+        for (let k = 0; k < text.length; ) {
+          const tag = tags.find((m) => m.index === k);
+          if (tag) {
+            k += tag[0].length;
+            continue;
+          }
+          const char = String.fromCodePoint((_a = text.codePointAt(k)) != null ? _a : 0);
+          fixed(char, line.content + k, line.content + k + char.length);
+          k += char.length;
+        }
+      }
+    }
+  }
+  const defined = parseFootnotes(raw);
+  const definitions = [...defined.values()].map(({ start, end }) => ({ start, end }));
+  const inDefinition = (at) => definitions.some((d) => at >= d.start && at < d.end);
+  const footnotes = [];
+  const seen = /* @__PURE__ */ new Set();
+  const visit = (own) => {
+    var _a2;
+    for (const { char, start, end } of own) {
+      if (char !== FOOTNOTE_MARK) continue;
+      const id = (_a2 = raw.slice(start, end).match(/^\[\^([^\]\s]+)\]$/)) == null ? void 0 : _a2[1];
+      if (id !== void 0) {
+        const definition = defined.get(id);
+        if (!definition || seen.has(id)) continue;
+        seen.add(id);
+        const range3 = { start: definition.start, end: definition.end };
+        footnotes.push({ ...range3, inline: false, characters: between(characters, range3.start, range3.end) });
+        continue;
+      }
+      const range2 = inline.find((note) => note.start === start + 2);
+      if (!range2) continue;
+      const text = [];
+      const line = { ...range2, text: true, content: range2.start, opens: true, row: false };
+      readInline(raw, range2.start, range2.end, [line], references, text, inline);
+      footnotes.push({ ...range2, inline: true, characters: text });
+    }
+  };
+  visit(characters.filter((c) => c.char === FOOTNOTE_MARK && !inDefinition(c.start)));
+  for (let k = 0; k < footnotes.length; k++) visit(footnotes[k].characters);
+  return { lines, characters, footnotes, definitions, references };
+}
+function between(characters, from, to) {
+  let low = 0;
+  let high = characters.length;
+  while (low < high) {
+    const middle = low + high >> 1;
+    if (characters[middle].start < from) low = middle + 1;
+    else high = middle;
+  }
+  let end = low;
+  while (end < characters.length && characters[end].start < to) end++;
+  return characters.slice(low, end);
+}
+function readNote(raw) {
+  if ((latest == null ? void 0 : latest.raw) !== raw) latest = { raw, note: read(raw) };
+  return latest.note;
+}
+function visibleCharacters(raw, from, to) {
+  var _a;
+  const note = readNote(raw);
+  const inside = note.footnotes.find((own) => own.inline && from >= own.start && to <= own.end);
+  return between((_a = inside == null ? void 0 : inside.characters) != null ? _a : note.characters, from, to);
+}
+function align(rendered, source) {
+  const n = rendered.length;
+  const m = source.length;
+  const result = new Int32Array(n).fill(-1);
+  let head = 0;
+  while (head < n && head < m && rendered[head] === source[head]) result[head] = head++;
+  let tail = 0;
+  while (tail < n - head && tail < m - head && rendered[n - 1 - tail] === source[m - 1 - tail]) {
+    result[n - 1 - tail] = m - 1 - tail;
+    tail++;
+  }
+  const a = rendered.slice(head, n - tail);
+  const b = source.slice(head, m - tail);
+  if (!a.length || !b.length) return result;
+  const limit = Math.min(MAX_EDITS, a.length + b.length);
+  const reach = new Int32Array(2 * limit + 3);
+  const middle = limit + 1;
+  const trace = [];
+  let edits = -1;
+  for (let d = 0; d <= limit && edits < 0; d++) {
+    trace.push(reach.slice(middle - d - 1, middle + d + 2));
+    for (let k = -d; k <= d; k += 2) {
+      const down = k === -d || k !== d && reach[middle + k - 1] < reach[middle + k + 1];
+      let x2 = down ? reach[middle + k + 1] : reach[middle + k - 1] + 1;
+      let y2 = x2 - k;
+      while (x2 < a.length && y2 < b.length && a[x2] === b[y2]) {
+        x2++;
+        y2++;
+      }
+      reach[middle + k] = x2;
+      if (x2 >= a.length && y2 >= b.length) {
+        edits = d;
+        break;
+      }
+    }
+  }
+  if (edits < 0) return null;
+  let x = a.length;
+  let y = b.length;
+  for (let d = edits; d >= 0; d--) {
+    const before = trace[d];
+    const get = (k2) => before[k2 + d + 1];
+    const k = x - y;
+    const down = k === -d || k !== d && get(k - 1) < get(k + 1);
+    const previousK = down ? k + 1 : k - 1;
+    const previousX = d === 0 ? 0 : get(previousK);
+    const previousY = d === 0 ? 0 : previousX - previousK;
+    while (x > previousX && y > previousY) {
+      x--;
+      y--;
+      result[head + x] = head + y;
+    }
+    x = previousX;
+    y = previousY;
+  }
+  return result;
+}
+var MATH_MARK, MEDIA_MARK, FOOTNOTE_MARK, UNSEEN, entities, QUOTE, FENCE, OPENING_FENCE, LIST_MARK, PREFIX, CALLOUT, RULE, UNDERLINE, TABLE_RULE, REFERENCE, HTML_BLOCK, HTML_ALONE, count, width, latest, MAX_EDITS;
+var init_visibleSource = __esm({
+  "src/utils/visibleSource.ts"() {
+    init_colors();
+    init_highlights();
+    init_inlineParser();
+    MATH_MARK = "\uE000";
+    MEDIA_MARK = "\uE001";
+    FOOTNOTE_MARK = "\uE002";
+    UNSEEN = /[\s\u00ad\u200b\u2060\ufeff]|\u200c|\u200d|\ufe0e|\ufe0f/;
+    entities = /* @__PURE__ */ new Map();
+    QUOTE = /^[ \t]*(?:>[ \t]?)+/;
+    FENCE = /^[ \t]*(`{3,}|~{3,})/;
+    OPENING_FENCE = /^[ \t]*(?:(?:[-*+]|\d{1,9}[.)]|\[\^[^\]\s]+\]:)[ \t]+)*(`{3,}(?!.*`)|~{3,})/;
+    LIST_MARK = /^[ \t]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)/;
+    PREFIX = /^[ \t]*(?:\[\^[^\]\s]+\]:[ \t]*)?(?:(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)(?:\[.\](?:[ \t]+|$))?|>[ \t]?)*(?:#{1,6}(?=[ \t]|$))?/;
+    CALLOUT = /^[ \t]*\[!([^\][\n|]+)[^\][\n]*\][+-]?[ \t]*/;
+    RULE = /^[ \t]*([-*_])[ \t]*(?:\1[ \t]*){2,}$/;
+    UNDERLINE = /^ {0,3}(?:=+|-+)[ \t]*$/;
+    TABLE_RULE = /^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/;
+    REFERENCE = /^ {0,3}\[([^\]^\n][^\]\n]*)\]:[ \t]*(?:<[^>\n]*>|\S+)(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/;
+    HTML_BLOCK = /^ {0,3}<\/?(?:address|article|aside|blockquote|body|center|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|nav|ol|optgroup|option|p|param|pre|script|section|style|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$)/i;
+    HTML_ALONE = /^ {0,3}<\/?[A-Za-z][\w-]*(?:\s[^<>]*)?>[ \t]*$/;
+    count = (text, part) => text.split(part).length - 1;
+    width = (indent) => [...indent].reduce((n, char) => char === "	" ? n + 4 - n % 4 : n + 1, 0);
+    latest = null;
+    MAX_EDITS = 2500;
   }
 });
 
@@ -521,6 +1263,26 @@ function removeHighlightFromRaw(raw, highlight) {
   const after = raw.slice(highlight.closeTagEnd);
   return before + inner + after;
 }
+function joinWords(words) {
+  return words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
+}
+function extrasOf(highlight) {
+  return [highlight.tagsText ? "tags" : "", highlight.footnoteId ? "annotation" : ""].filter(Boolean);
+}
+function removeHighlightAndExtrasFromRaw(raw, highlight) {
+  var _a, _b;
+  if (!highlight) return raw;
+  const id = highlight.footnoteId;
+  const updated = applyDeletions(raw, [
+    { start: (_a = highlight.tagsStart) != null ? _a : 0, end: (_b = highlight.tagsEnd) != null ? _b : 0 },
+    { start: highlight.openTagStart, end: highlight.innerStart },
+    { start: highlight.innerEnd, end: highlight.closeTagEnd },
+    ...highlight.footnoteRefs.filter((ref) => ref.id === id)
+  ]);
+  if (!id || parseFootnoteRefs(updated).some((ref) => ref.id === id)) return updated;
+  const def = parseFootnotes(updated).get(id);
+  return def ? removeDefinition(updated, def) : updated;
+}
 function updateHighlightTagsInRaw(raw, highlight, newTagsText) {
   if (!highlight) return raw;
   const normalized = normalizeTagsText(newTagsText);
@@ -575,7 +1337,11 @@ function removeDefinition(raw, def) {
 function addFootnoteToRaw(raw, offset, text) {
   const newline = detectNewline(raw);
   const id = nextNumericFootnoteId(raw);
-  const withRef = `${raw.slice(0, offset)}[^${id}]${raw.slice(offset)}`;
+  const from = raw.lastIndexOf("\n", offset - 1) + 1;
+  const to = raw.indexOf("\n", offset);
+  const line = raw.slice(from, to < 0 ? raw.length : to);
+  const space = needsSpaceBefore(line, offset - from, { references: readNote(raw).references }) ? " " : "";
+  const withRef = `${raw.slice(0, offset)}${space}[^${id}]${raw.slice(offset)}`;
   return `${withRef.trimEnd()}${newline}${newline}${footnoteDefinition(id, text, newline)}${newline}`;
 }
 function updateFootnoteInRaw(raw, footnoteId, newText) {
@@ -606,13 +1372,13 @@ function updateHighlightAnnotationInRaw(raw, highlight, newAnnotationText, footn
 }
 function annotatedHighlightAt(raw, start, end) {
   var _a;
-  const blank = (from, to) => !/[\p{L}\p{N}]/u.test(raw.slice(from, to));
+  const blank2 = (from, to) => !/[\p{L}\p{N}]/u.test(raw.slice(from, to));
   return (_a = parseHighlights(raw).highlights.find((h) => {
     var _a2;
     if (!h.footnoteId) return false;
     const contentEnd = h.footnotePlacement === "inside" ? h.footnoteStart : h.innerEnd;
     const reach = Math.max(h.closeTagEnd, (_a2 = h.footnoteEnd) != null ? _a2 : 0);
-    return start >= h.openTagStart && end <= reach && start < contentEnd && blank(h.innerStart, start) && blank(end, contentEnd);
+    return start >= h.openTagStart && end <= reach && start < contentEnd && blank2(h.innerStart, start) && blank2(end, contentEnd);
   })) != null ? _a : null;
 }
 function removeFootnoteFromRaw(raw, footnoteId) {
@@ -643,8 +1409,8 @@ function removeAllFootnotesFromRaw(raw) {
 function applyDeletions(raw, deletions) {
   const ranges = (deletions || []).filter((r) => r && Number.isInteger(r.start) && Number.isInteger(r.end) && r.end > r.start).sort((a, b) => b.start - a.start);
   let updated = raw;
-  for (const range of ranges) {
-    updated = updated.slice(0, range.start) + updated.slice(range.end);
+  for (const range2 of ranges) {
+    updated = updated.slice(0, range2.start) + updated.slice(range2.end);
   }
   return updated;
 }
@@ -665,8 +1431,8 @@ function mergeAdjacentHighlightsInRaw(raw) {
       if (a.type !== b.type) continue;
       if ((a.tagsText || "").trim() || (b.tagsText || "").trim()) continue;
       if (a.footnoteId || b.footnoteId) continue;
-      const between = updated.slice(a.closeTagEnd, b.openTagStart);
-      if (!/^\s*$/.test(between)) continue;
+      const between2 = updated.slice(a.closeTagEnd, b.openTagStart);
+      if (!/^\s*$/.test(between2)) continue;
       if (a.color !== b.color) continue;
       if (a.type === "html") {
         const aOpen = updated.slice(a.openTagStart, a.openTagEnd);
@@ -730,6 +1496,8 @@ function removeAllHighlightsFromRaw(raw) {
 var FOOTNOTE_DEFINITION, FOOTNOTE_INDENT, BLOCK_START;
 var init_highlights = __esm({
   "src/utils/highlights.ts"() {
+    init_inlineParser();
+    init_visibleSource();
     init_colors();
     FOOTNOTE_DEFINITION = /^ {0,3}\[\^([^\]\s]+)\]:[ \t]*(.*)$/;
     FOOTNOTE_INDENT = /^(?: {4}|\t)/;
@@ -1354,17 +2122,18 @@ var FloatingManager = class {
       }
       let node = sel.anchorNode;
       while (node && node !== activeDocument.body) {
-        if (node.nodeName === "PRE" || node.nodeName === "CODE") {
+        if (node.nodeName === "PRE") {
+          this._selectionSnapshot = null;
           this.hide();
           return;
         }
         node = node.parentNode;
       }
-      const range = sel.getRangeAt(0);
-      const rect = range.getBoundingClientRect();
+      const range2 = sel.getRangeAt(0);
+      const rect = range2.getBoundingClientRect();
       this._selectionSnapshot = {
         text: snippet,
-        range: range.cloneRange()
+        range: range2.cloneRange()
       };
       this.show(rect);
     } else {
@@ -1536,6 +2305,359 @@ function findBlockAt(blocks, position) {
   return null;
 }
 
+// src/utils/renderedHighlights.ts
+init_colors();
+init_highlights();
+var sections = /* @__PURE__ */ new WeakMap();
+function rememberSection(el, ctx) {
+  sections.set(el, ctx);
+}
+function sectionOf(from) {
+  const element = from.nodeType === 1 ? from : from.parentElement;
+  for (let node = element; node; node = node.parentElement) {
+    if (sections.has(node)) return node;
+  }
+  return null;
+}
+function sourcePathOf(element) {
+  var _a, _b;
+  const section = sectionOf(element);
+  return section ? (_b = (_a = sections.get(section)) == null ? void 0 : _a.sourcePath) != null ? _b : null : null;
+}
+function sectionSource(section) {
+  const context = sections.get(section);
+  if (!context) return null;
+  const info = context.getSectionInfo(section);
+  return { path: context.sourcePath, lines: info ? { start: info.lineStart, end: info.lineEnd } : null };
+}
+function stripMarkdown(text) {
+  if (!text) return "";
+  return text.replace(/\[\[(?:(?:[^\]|]|\](?!\]))+\|)?((?:[^\]]|\](?!\]))+)\]\]/g, "$1").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/[*_~`]+/g, "");
+}
+function comparable(text) {
+  return text.normalize("NFC").replace(/[^\p{L}\p{N}]+/gu, "");
+}
+function comparableMark(mark) {
+  var _a;
+  const copy = mark.cloneNode(true);
+  copy.querySelectorAll("sup.footnote-ref, .footnote-backref").forEach((el) => el.remove());
+  return comparable((_a = copy.textContent) != null ? _a : "");
+}
+function comparableSource(highlight) {
+  const text = stripHighlightMarkers(highlight.text).replace(/<[^>]+>/g, "");
+  return comparable(stripMarkdown(text));
+}
+function highlightOfMark(mark, raw) {
+  var _a, _b, _c;
+  const { highlights } = parseHighlights(raw);
+  const key = comparableMark(mark);
+  const section = sectionOf(mark);
+  const info = section ? (_a = sections.get(section)) == null ? void 0 : _a.getSectionInfo(section) : null;
+  if (section && info) {
+    const inSection = highlights.filter((h) => h.line >= info.lineStart && h.line <= info.lineEnd);
+    const marks = Array.from(section.querySelectorAll("mark")).filter((m) => sectionOf(m) === section);
+    const same2 = inSection.filter((h) => comparableSource(h) === key);
+    const sameMarks = marks.filter((m) => comparableMark(m) === key);
+    if (key && same2.length && same2.length === sameMarks.length) return (_b = same2[sameMarks.indexOf(mark)]) != null ? _b : null;
+    if (marks.length === inSection.length) return (_c = inSection[marks.indexOf(mark)]) != null ? _c : null;
+    return same2.length === 1 ? same2[0] : null;
+  }
+  let candidates = highlights;
+  if (mark.closest(".footnotes")) {
+    const definitions = [...parseFootnotes(raw).values()];
+    candidates = highlights.filter((h) => definitions.some((d) => h.start >= d.start && h.end <= d.end));
+  }
+  const same = candidates.filter((h) => key && comparableSource(h) === key);
+  return same.length === 1 ? same[0] : null;
+}
+function markOfHighlight(root, highlight, raw) {
+  var _a;
+  const key = comparableSource(highlight);
+  return (_a = Array.from(root.querySelectorAll("mark")).find(
+    (mark) => {
+      var _a2;
+      return comparableMark(mark) === key && ((_a2 = highlightOfMark(mark, raw)) == null ? void 0 : _a2.id) === highlight.id;
+    }
+  )) != null ? _a : null;
+}
+
+// src/utils/selectionSource.ts
+init_visibleSource();
+var NOT_NOTE_TEXT = "button, style, script, .footnote-backref, .copy-code-button, .code-block-flair, .frontmatter, .frontmatter-container, .callout-icon, .callout-fold, .list-bullet, .list-collapse-indicator, .heading-collapse-indicator, .collapse-indicator, .mod-header, .mod-footer";
+function markFor(element) {
+  if (element.matches("sup.footnote-ref")) return FOOTNOTE_MARK;
+  if (element.matches(".math")) return MATH_MARK;
+  if (element.matches(".internal-embed, img, video, audio, iframe")) return MEDIA_MARK;
+  return null;
+}
+function readRendered(root) {
+  const out = [];
+  const visit = (node) => {
+    var _a, _b;
+    if (node.nodeType === 3) {
+      const text = (_a = node.nodeValue) != null ? _a : "";
+      for (let k = 0; k < text.length; ) {
+        const char = String.fromCodePoint((_b = text.codePointAt(k)) != null ? _b : 0);
+        if (isSeen(char)) out.push({ char, node, offset: k });
+        k += char.length;
+      }
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    if (node !== root) {
+      const element = node;
+      if (element.matches(NOT_NOTE_TEXT)) return;
+      const mark = markFor(element);
+      if (mark) {
+        out.push({ char: mark, node, offset: 0 });
+        return;
+      }
+    }
+    node.childNodes.forEach(visit);
+  };
+  visit(root);
+  return out;
+}
+function isSelected(range2, { char, node, offset }) {
+  if (!range2.intersectsNode(node)) return false;
+  if (node.nodeType === 3) {
+    if (node === range2.startContainer && offset + char.length <= range2.startOffset) return false;
+    if (node === range2.endContainer && offset >= range2.endOffset) return false;
+    return true;
+  }
+  const parent = node.parentNode;
+  if (!parent) return false;
+  const index = Array.from(parent.childNodes).indexOf(node);
+  if (range2.comparePoint(parent, index) === 0 && range2.comparePoint(parent, index + 1) === 0) return true;
+  const inside = range2.cloneRange();
+  if (range2.comparePoint(parent, index) !== 0) inside.setStart(range2.startContainer, range2.startOffset);
+  else inside.setStartBefore(node);
+  if (range2.comparePoint(parent, index + 1) === 0) inside.setEndAfter(node);
+  return inside.toString().trim() !== "";
+}
+var isWord = (char) => /[\p{L}\p{N}]/u.test(char);
+var wordsOf = (characters) => characters.map(({ char }) => char).filter(isWord).join("");
+var Alignment = class {
+  constructor(rendered, source) {
+    this.rendered = rendered;
+    this.source = source;
+    this.map = align(
+      rendered.map((c) => c.char),
+      source.map((c) => c.char)
+    );
+  }
+  /**
+   * Whether the character at `index` is certain: it and its neighbours, up to
+   * a few on either side, sit together in the source too, with no word of the
+   * source between them that is not rendered.
+   */
+  certain(index) {
+    const map = this.map;
+    if (!map || map[index] < 0) return false;
+    const agree = (step) => {
+      let count2 = 0;
+      let at = map[index];
+      for (let k = index + step; count2 < 8 && k >= 0 && k < this.rendered.length; k += step) {
+        if (map[k] < 0) {
+          if (isWord(this.rendered[k].char)) break;
+          continue;
+        }
+        const between2 = step > 0 ? this.source.slice(at + 1, map[k]) : this.source.slice(map[k] + 1, at);
+        if (wordsOf(between2)) break;
+        at = map[k];
+        count2++;
+      }
+      return count2;
+    };
+    const before = agree(-1);
+    const after = agree(1);
+    return before + after >= Math.min(6, this.rendered.length - 1);
+  }
+  /**
+   * The source range of the rendered characters `from` to `to`, or null when
+   * the two texts do not read the same there. Characters at either end that
+   * the note does not hold, such as a callout's default title, are passed
+   * over.
+   */
+  locate(from, to) {
+    const map = this.map;
+    if (!map) return null;
+    let first = from;
+    while (first <= to && map[first] < 0) first++;
+    let last = to;
+    while (last >= first && map[last] < 0) last--;
+    if (first > last || !this.certain(first) || !this.certain(last)) return null;
+    let words = 0;
+    let found = 0;
+    for (let k = from; k <= to; k++) {
+      if (!isWord(this.rendered[k].char)) continue;
+      words++;
+      if (map[k] >= 0) found++;
+    }
+    if (found < words * 0.9) return null;
+    return { start: this.source[map[first]].start, end: this.source[map[last]].end };
+  }
+};
+function lineRange(raw, from, to) {
+  let start = 0;
+  for (let line = 0; line < from; line++) {
+    const next = raw.indexOf("\n", start);
+    if (next < 0) break;
+    start = next + 1;
+  }
+  let end = start;
+  for (let line = from; line <= to; line++) {
+    const next = raw.indexOf("\n", end);
+    if (next < 0) return { start, end: raw.length };
+    end = next + 1;
+  }
+  return { start, end: Math.max(start, end - 1) };
+}
+function footnoteShown(item, raw) {
+  var _a;
+  const words = (el) => wordsOf(readRendered(el));
+  const text = words(item);
+  const list = item.closest(".footnotes");
+  if (!list) return null;
+  const items = Array.from(list.querySelectorAll("li")).filter((el) => footnoteOf(el) === el);
+  const { footnotes } = readNote(raw);
+  const at = footnotes[items.indexOf(item)];
+  if (at && (items.length === footnotes.length || wordsOf(at.characters) === text)) return at;
+  const same = footnotes.filter((note) => text && wordsOf(note.characters) === text);
+  const alike = items.filter((el) => words(el) === text);
+  return same.length === alike.length ? (_a = same[alike.indexOf(item)]) != null ? _a : null : null;
+}
+function footnoteOf(node) {
+  var _a;
+  const element = node.nodeType === 1 ? node : node.parentElement;
+  return (_a = element == null ? void 0 : element.closest(".footnotes > ol > li")) != null ? _a : null;
+}
+async function locateRange(range2, read2) {
+  var _a, _b, _c;
+  const common = range2.commonAncestorContainer;
+  const top = common.nodeType === 3 ? common.parentNode : common;
+  if (!top) return null;
+  const selected = readRendered(top).filter((c) => isSelected(range2, c));
+  const groups = [];
+  selected.forEach((c, index) => {
+    const section = sectionOf(c.node);
+    if (!section) return;
+    const note = footnoteOf(c.node);
+    const unit = note != null ? note : section;
+    const group = groups[groups.length - 1];
+    if ((group == null ? void 0 : group.unit) === unit) group.to = index;
+    else groups.push({ unit, section, note: note !== null, from: index, to: index });
+  });
+  if (!groups.length) return null;
+  const path = (_a = sectionSource(groups[0].section)) == null ? void 0 : _a.path;
+  const raw = path === void 0 ? null : await read2(path);
+  if (path === void 0 || raw === null) return null;
+  const locate = ({ unit, section, note, from, to }) => {
+    var _a2;
+    const info = sectionSource(section);
+    if (!info || info.path !== path) return "none";
+    let source;
+    if (note) source = (_a2 = footnoteShown(unit, raw)) == null ? void 0 : _a2.characters;
+    else if (info.lines) {
+      const lines = lineRange(raw, info.lines.start, info.lines.end);
+      source = visibleCharacters(raw, lines.start, lines.end);
+      if (source.every((c) => c.fixed)) return "none";
+    }
+    if (!source) return null;
+    const rendered = readRendered(unit);
+    const indexOf = (c) => rendered.findIndex((r) => r.node === c.node && r.offset === c.offset);
+    const first = indexOf(selected[from]);
+    const last2 = indexOf(selected[to]);
+    if (first < 0 || last2 < 0) return "none";
+    return new Alignment(rendered, source).locate(first, last2);
+  };
+  let spans = [];
+  const text = groups.filter((group) => !group.note);
+  const end = (order) => {
+    for (const group of order) {
+      const found = locate(group);
+      if (found !== "none") return found;
+    }
+    return "none";
+  };
+  const head = end(text);
+  const tail = text.length > 1 ? end([...text].reverse()) : head;
+  if (!head || !tail) return null;
+  if (head !== "none" && tail !== "none") {
+    if (tail.end < head.start) return null;
+    spans = without({ start: head.start, end: tail.end }, foldedSpans(top, range2, path, raw));
+  }
+  for (const group of groups) {
+    const found = group.note ? locate(group) : "none";
+    if (!found) return null;
+    if (found !== "none") spans.push(found);
+  }
+  const last = (_b = spans[spans.length - 1]) != null ? _b : { start: 0, end: 0 };
+  return { path, raw, start: ((_c = spans[0]) != null ? _c : last).start, end: last.end, spans };
+}
+function without(span, holes) {
+  return holes.reduce(
+    (spans, hole) => spans.flatMap(
+      ({ start, end }) => hole.end <= start || hole.start >= end ? [{ start, end }] : [
+        { start, end: hole.start },
+        { start: hole.end, end }
+      ].filter((part) => part.start < part.end)
+    ),
+    [span]
+  );
+}
+function foldedSpans(top, range2, path, raw) {
+  const root = top.nodeType === 1 ? top : top.parentElement;
+  if (!root) return [];
+  const own = root.closest(".is-collapsed");
+  const folded = [...own ? [own] : [], ...Array.from(root.querySelectorAll(".is-collapsed"))];
+  return folded.flatMap((element) => {
+    var _a;
+    const section = sectionOf(element);
+    const info = section && range2.intersectsNode(element) ? sectionSource(section) : null;
+    if (!section || (info == null ? void 0 : info.path) !== path || !info.lines) return [];
+    const lines = lineRange(raw, info.lines.start, info.lines.end);
+    const heading = element === section ? section.querySelector("h1, h2, h3, h4, h5, h6") : null;
+    if (heading) {
+      const rank = Number(heading.tagName[1]);
+      const next = readNote(raw).lines.find(
+        (line) => {
+          var _a2, _b;
+          return line.start > lines.end && line.text && ((_b = (_a2 = raw.slice(line.start, line.content).match(/^ {0,3}(#{1,6})/)) == null ? void 0 : _a2[1].length) != null ? _b : 7) <= rank;
+        }
+      );
+      return [{ start: lines.end, end: (_a = next == null ? void 0 : next.start) != null ? _a : raw.length }];
+    }
+    if (!element.matches(".callout, li")) return [];
+    const hidden = Array.from(element.children).filter((child) => child.matches(".callout-content, ul, ol"));
+    const rendered = readRendered(section);
+    const alignment = new Alignment(rendered, visibleCharacters(raw, lines.start, lines.end));
+    return hidden.flatMap((child) => {
+      const inside = rendered.flatMap((c, index) => child.contains(c.node) ? [index] : []);
+      if (!inside.length) return [];
+      const found = alignment.locate(inside[0], inside[inside.length - 1]);
+      return found ? [found] : [];
+    });
+  });
+}
+function selectedWords(range2) {
+  const common = range2.commonAncestorContainer;
+  const top = common.nodeType === 3 ? common.parentNode : common;
+  if (!top) return "";
+  return wordsOf(readRendered(top).filter((c) => isSelected(range2, c))).normalize("NFC");
+}
+function showsWords(raw, start, end, words) {
+  const shown = visibleWords(raw, start, end).normalize("NFC");
+  const letters = (text) => text.replace(/\p{N}+/gu, "");
+  return letters(shown) === letters(words) && (letters(words) !== "" || shown === words);
+}
+function visibleWords(raw, start, end) {
+  return wordsOf(visibleCharacters(raw, start, end));
+}
+function visibleText(raw, start, end) {
+  return visibleCharacters(raw, start, end).map(({ char }) => char).join("");
+}
+
 // src/core/SelectionLogic.ts
 init_colors();
 var BLOCK_LEVEL_TAGS_FOR_SPLIT = /* @__PURE__ */ new Set([
@@ -1656,14 +2778,6 @@ var SelectionLogic = class {
       diagnostics.strategies.strippedMatch = { tried: true, found: candidates.length };
     }
     if (candidates.length === 0) {
-      candidates = this.findFuzzyCandidates(bodyContent, snippet, 0);
-      diagnostics.strategies.fuzzyMatch = { tried: true, found: candidates.length };
-    }
-    if (candidates.length === 0) {
-      candidates = this.findProximityCandidates(bodyContent, snippet, 0);
-      diagnostics.strategies.proximityMatch = { tried: true, found: candidates.length };
-    }
-    if (candidates.length === 0) {
       const withoutMarkers = snippet.replace(/([\p{L}.,;:!?"'”’)\]])\d{1,3}(?=$|[\s\p{P}])/gu, "$1");
       if (withoutMarkers !== snippet && withoutMarkers.trim()) {
         const retries = [
@@ -1673,10 +2787,22 @@ var SelectionLogic = class {
         ];
         for (const retry of retries) {
           candidates = retry(bodyContent, withoutMarkers);
-          if (candidates.length > 0) break;
+          if (candidates.length === 0) continue;
+          snippet = withoutMarkers;
+          break;
         }
         diagnostics.strategies.footnoteMarkerRetry = { tried: true, found: candidates.length };
       }
+    }
+    const selectedWords2 = snippet.normalize("NFC").replace(/[^\p{L}\p{N}]+/gu, "");
+    const readsAlike = (found) => visibleWords(bodyContent, found.start, found.end).normalize("NFC") === selectedWords2;
+    if (candidates.length === 0) {
+      candidates = this.findFuzzyCandidates(bodyContent, snippet, 0).filter(readsAlike);
+      diagnostics.strategies.fuzzyMatch = { tried: true, found: candidates.length };
+    }
+    if (candidates.length === 0) {
+      candidates = this.findProximityCandidates(bodyContent, snippet, 0).filter(readsAlike);
+      diagnostics.strategies.proximityMatch = { tried: true, found: candidates.length };
     }
     if (candidates.length === 0) {
       this.lastFailureReport = this.classifyFailure(selectionSnippet, snippet, bodyContent, diagnostics);
@@ -1704,7 +2830,41 @@ var SelectionLogic = class {
     if (!result) {
       return null;
     }
-    return this.mapVirtualToPhysical(result.start, result.end, virtual.segments);
+    const fitted = this.fitPunctuation(fullRaw, result, snippet);
+    return this.mapVirtualToPhysical(fitted.start, fitted.end, virtual.segments);
+  }
+  /**
+   * The strategies above match words, and can leave out the punctuation the
+   * selection begins or ends with. Take in what was selected, and no more.
+   */
+  fitPunctuation(raw, found, snippet) {
+    var _a, _b, _c, _d, _e, _f, _g, _h;
+    const plain = (text) => text.replace(/[“”„]/g, '"').replace(/[‘’‚]/g, "'").replace(/[–—]/g, "-").replace(/\s+/g, "");
+    const shown = plain(visibleText(raw, found.start, found.end));
+    const selected = plain(snippet);
+    const extend = (from, step, wanted) => {
+      var _a2, _b2;
+      let reach = from;
+      let at = from;
+      for (const char of wanted) {
+        while (raw[at] !== char && /[ \t*_~=\\]/.test((_a2 = raw[at]) != null ? _a2 : "")) at += step;
+        if (plain((_b2 = raw[at]) != null ? _b2 : "") !== char) break;
+        at += step;
+        reach = at;
+      }
+      return reach;
+    };
+    const edges = { start: found.start, end: found.end };
+    const after = (_b = (_a = selected.match(/[^\p{L}\p{N}]+$/u)) == null ? void 0 : _a[0]) != null ? _b : "";
+    const has = (_d = (_c = shown.match(/[^\p{L}\p{N}]+$/u)) == null ? void 0 : _c[0]) != null ? _d : "";
+    if (after.startsWith(has)) edges.end = extend(found.end, 1, [...after.slice(has.length)]);
+    const before = (_f = (_e = selected.match(/^[^\p{L}\p{N}]+/u)) == null ? void 0 : _e[0]) != null ? _f : "";
+    const had = (_h = (_g = shown.match(/^[^\p{L}\p{N}]+/u)) == null ? void 0 : _g[0]) != null ? _h : "";
+    if (before.endsWith(had)) {
+      const missing = [...before.slice(0, before.length - had.length)].reverse();
+      edges.start = extend(found.start - 1, -1, missing) + 1;
+    }
+    return edges;
   }
   async resolveVirtualContent(file, depth = 0, opContext = { cache: /* @__PURE__ */ new Map(), visited: /* @__PURE__ */ new Set() }, fragment = null) {
     if (depth > 5) {
@@ -1738,10 +2898,10 @@ var SelectionLogic = class {
     let sliceStart = 0;
     let sliceEnd = raw.length;
     if (fragmentKey) {
-      const range = this.findEmbedFragmentRange(raw, fragmentKey);
-      if (range) {
-        sliceStart = Math.max(0, Math.min(raw.length, range.start));
-        sliceEnd = Math.max(sliceStart, Math.min(raw.length, range.end));
+      const range2 = this.findEmbedFragmentRange(raw, fragmentKey);
+      if (range2) {
+        sliceStart = Math.max(0, Math.min(raw.length, range2.start));
+        sliceEnd = Math.max(sliceStart, Math.min(raw.length, range2.end));
       }
     }
     let virtualText = "";
@@ -1883,8 +3043,8 @@ var SelectionLogic = class {
       if (parts.length) candidates.push(parts[parts.length - 1]);
     }
     for (const cand of candidates) {
-      const range = this.findHeadingRange(raw, cand);
-      if (range) return range;
+      const range2 = this.findHeadingRange(raw, cand);
+      if (range2) return range2;
     }
     return null;
   }
@@ -2925,7 +4085,58 @@ var SelectionLogic = class {
 };
 
 // src/modals/TagSuggestModal.ts
+var import_obsidian3 = require("obsidian");
+
+// src/ui/noteInput.ts
 var import_obsidian2 = require("obsidian");
+function growWithContent(input) {
+  input.addClass("reading-highlighter-note-input");
+  const fit = () => {
+    input.setCssProps({ "--rht-input-height": "auto" });
+    const borders = input.offsetHeight - input.clientHeight;
+    input.setCssProps({ "--rht-input-height": `${input.scrollHeight + borders}px` });
+  };
+  input.addEventListener("input", fit);
+  fit();
+}
+function submitOnEnter(input, submit) {
+  input.addEventListener("keydown", (evt) => {
+    if (evt.key !== "Enter" || evt.isComposing) return;
+    const forced = evt.metaKey || evt.ctrlKey;
+    if (!forced && (evt.shiftKey || import_obsidian2.Platform.isMobile)) return;
+    evt.preventDefault();
+    submit();
+  });
+}
+function keepAboveKeyboard(modal) {
+  const { modalEl, contentEl } = modal;
+  const win = modalEl.ownerDocument.defaultView;
+  if (!import_obsidian2.Platform.isMobile || !win) return;
+  const viewport = win.visualViewport;
+  const showInput = () => {
+    const active = modalEl.ownerDocument.activeElement;
+    if (active && contentEl.contains(active)) active.scrollIntoView({ block: "nearest" });
+  };
+  const measure = () => {
+    const covered = viewport ? win.innerHeight - viewport.height - viewport.offsetTop : 0;
+    modalEl.setCssProps({ "--rht-covered": `${Math.max(0, Math.round(covered))}px` });
+  };
+  const resized = new ResizeObserver(() => {
+    if (modalEl.isConnected) {
+      showInput();
+      return;
+    }
+    resized.disconnect();
+    viewport == null ? void 0 : viewport.removeEventListener("resize", measure);
+  });
+  resized.observe(modalEl);
+  viewport == null ? void 0 : viewport.addEventListener("resize", measure);
+  contentEl.addEventListener("focusin", showInput);
+  contentEl.addEventListener("input", showInput);
+  measure();
+}
+
+// src/modals/TagSuggestModal.ts
 function asText(value) {
   if (typeof value === "string") return value;
   if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
@@ -2933,7 +4144,7 @@ function asText(value) {
   }
   return "";
 }
-var TagSuggestModal = class extends import_obsidian2.Modal {
+var TagSuggestModal = class extends import_obsidian3.Modal {
   constructor(plugin, onChoose) {
     super(plugin.app);
     this.allTags = [];
@@ -3000,6 +4211,7 @@ var TagSuggestModal = class extends import_obsidian2.Modal {
       }
     });
     this.renderSuggestions("");
+    keepAboveKeyboard(this);
   }
   /**
    * Get smart tag suggestions based on:
@@ -3111,30 +4323,6 @@ var TagSuggestModal = class extends import_obsidian2.Modal {
 
 // src/modals/AnnotationModal.ts
 var import_obsidian4 = require("obsidian");
-
-// src/ui/noteInput.ts
-var import_obsidian3 = require("obsidian");
-function growWithContent(input) {
-  input.addClass("reading-highlighter-note-input");
-  const fit = () => {
-    input.setCssProps({ "--rht-input-height": "auto" });
-    const borders = input.offsetHeight - input.clientHeight;
-    input.setCssProps({ "--rht-input-height": `${input.scrollHeight + borders}px` });
-  };
-  input.addEventListener("input", fit);
-  fit();
-}
-function submitOnEnter(input, submit) {
-  input.addEventListener("keydown", (evt) => {
-    if (evt.key !== "Enter" || evt.isComposing) return;
-    const forced = evt.metaKey || evt.ctrlKey;
-    if (!forced && (evt.shiftKey || import_obsidian3.Platform.isMobile)) return;
-    evt.preventDefault();
-    submit();
-  });
-}
-
-// src/modals/AnnotationModal.ts
 var AnnotationModal = class extends import_obsidian4.Modal {
   constructor(app, onSubmit, existing = "") {
     super(app);
@@ -3166,11 +4354,12 @@ var AnnotationModal = class extends import_obsidian4.Modal {
     growWithContent(textArea.inputEl);
     submitOnEnter(textArea.inputEl, () => this.submit());
     window.setTimeout(() => textArea.inputEl.focus(), 50);
-    const footer = contentEl.createDiv({ cls: "modal-footer" });
+    const footer = this.modalEl.createDiv({ cls: "modal-footer" });
     const cancelBtn = footer.createEl("button", { text: "Cancel" });
     cancelBtn.onclick = () => this.close();
     const submitBtn = footer.createEl("button", { text: editing ? "Save" : "Add annotation", cls: "mod-cta" });
     submitBtn.onclick = () => this.submit();
+    keepAboveKeyboard(this);
   }
   submit() {
     const comment = this.comment.trim();
@@ -3187,75 +4376,6 @@ var AnnotationModal = class extends import_obsidian4.Modal {
 var import_obsidian7 = require("obsidian");
 init_export();
 init_highlights();
-
-// src/utils/renderedHighlights.ts
-init_colors();
-init_highlights();
-var sections = /* @__PURE__ */ new WeakMap();
-function rememberSection(el, ctx) {
-  sections.set(el, ctx);
-}
-function sectionOf(element) {
-  for (let node = element; node; node = node.parentElement) {
-    if (sections.has(node)) return node;
-  }
-  return null;
-}
-function sourcePathOf(element) {
-  var _a, _b;
-  const section = sectionOf(element);
-  return section ? (_b = (_a = sections.get(section)) == null ? void 0 : _a.sourcePath) != null ? _b : null : null;
-}
-function stripMarkdown(text) {
-  if (!text) return "";
-  return text.replace(/\[\[(?:(?:[^\]|]|\](?!\]))+\|)?((?:[^\]]|\](?!\]))+)\]\]/g, "$1").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/[*_~`]+/g, "");
-}
-function comparable(text) {
-  return text.normalize("NFC").replace(/[^\p{L}\p{N}]+/gu, "");
-}
-function comparableMark(mark) {
-  var _a;
-  const copy = mark.cloneNode(true);
-  copy.querySelectorAll("sup.footnote-ref, .footnote-backref").forEach((el) => el.remove());
-  return comparable((_a = copy.textContent) != null ? _a : "");
-}
-function comparableSource(highlight) {
-  const text = stripHighlightMarkers(highlight.text).replace(/<[^>]+>/g, "");
-  return comparable(stripMarkdown(text));
-}
-function highlightOfMark(mark, raw) {
-  var _a, _b, _c;
-  const { highlights } = parseHighlights(raw);
-  const key = comparableMark(mark);
-  const section = sectionOf(mark);
-  const info = section ? (_a = sections.get(section)) == null ? void 0 : _a.getSectionInfo(section) : null;
-  if (section && info) {
-    const inSection = highlights.filter((h) => h.line >= info.lineStart && h.line <= info.lineEnd);
-    const marks = Array.from(section.querySelectorAll("mark")).filter((m) => sectionOf(m) === section);
-    const same2 = inSection.filter((h) => comparableSource(h) === key);
-    const sameMarks = marks.filter((m) => comparableMark(m) === key);
-    if (key && same2.length && same2.length === sameMarks.length) return (_b = same2[sameMarks.indexOf(mark)]) != null ? _b : null;
-    if (marks.length === inSection.length) return (_c = inSection[marks.indexOf(mark)]) != null ? _c : null;
-    return same2.length === 1 ? same2[0] : null;
-  }
-  let candidates = highlights;
-  if (mark.closest(".footnotes")) {
-    const definitions = [...parseFootnotes(raw).values()];
-    candidates = highlights.filter((h) => definitions.some((d) => h.start >= d.start && h.end <= d.end));
-  }
-  const same = candidates.filter((h) => key && comparableSource(h) === key);
-  return same.length === 1 ? same[0] : null;
-}
-function markOfHighlight(root, highlight, raw) {
-  var _a;
-  const key = comparableSource(highlight);
-  return (_a = Array.from(root.querySelectorAll("mark")).find(
-    (mark) => {
-      var _a2;
-      return comparableMark(mark) === key && ((_a2 = highlightOfMark(mark, raw)) == null ? void 0 : _a2.id) === highlight.id;
-    }
-  )) != null ? _a : null;
-}
 
 // src/modals/BulkRecolorModal.ts
 var import_obsidian6 = require("obsidian");
@@ -3798,6 +4918,13 @@ var HighlightNavigatorView = class extends import_obsidian7.ItemView {
     menu.addItem((mi) => {
       mi.setTitle("Remove highlight").setIcon("trash-2").onClick(() => void this.removeSingleHighlight(item));
     });
+    const extras = extrasOf(item);
+    if (extras.length) {
+      menu.addItem((mi) => {
+        mi.setTitle(`Remove all: ${joinWords(["highlight", ...extras])}`).setIcon("eraser").onClick(() => void this.removeSingleHighlight(item, true));
+      });
+    }
+    menu.addSeparator();
     menu.addItem((mi) => {
       mi.setTitle("Remove all highlights (note)").setIcon("eraser").setWarning(true).onClick(async () => {
         await this.plugin.removeAllHighlightsInFile(currentFile);
@@ -3806,29 +4933,12 @@ var HighlightNavigatorView = class extends import_obsidian7.ItemView {
     });
     menu.showAtMouseEvent(event);
   }
-  /**
-   * Delete one highlight, leaving its text in place. Removing a single
-   * highlight previously meant opening the edit modal, which is several taps
-   * for the most common cleanup there is.
-   */
-  async removeSingleHighlight(item) {
+  /** Delete one highlight, leaving its text in place; with `everything`, its tags and annotation too. */
+  async removeSingleHighlight(item, everything = false) {
     const currentFile = this.currentFile;
     if (!currentFile) return;
     try {
-      await this.plugin.saveUndoState(currentFile);
-      let found = false;
-      const result = await this.app.vault.process(currentFile, (data) => {
-        const highlight = locateHighlight(parseHighlights(data), item);
-        if (!highlight) return data;
-        found = true;
-        return removeHighlightFromRaw(data, highlight);
-      });
-      if (found) {
-        await this.plugin.recordUndoResult(currentFile, result);
-        this.plugin.noticeWithUndo("Highlight removed.");
-      } else {
-        this.plugin.notify("Highlight not found (it may have moved).");
-      }
+      await this.plugin.removeHighlight(currentFile, item, everything);
       await this.refresh(true);
     } catch (err) {
       console.error("Reader Highlighter Tags: failed to remove highlight.", err);
@@ -4340,7 +5450,7 @@ var ResearchView = class extends import_obsidian8.ItemView {
         counts.set(key, entry);
       }
     }
-    const options = [...counts].map(([key, { label, count }]) => ({ key, label, count }));
+    const options = [...counts].map(([key, { label, count: count2 }]) => ({ key, label, count: count2 }));
     options.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
     if (untagged) options.push({ key: UNTAGGED, label: "Untagged", count: untagged });
     return options;
@@ -4755,26 +5865,26 @@ function collapseWhitespace(raw, rawIndex) {
   }
   return { text: out, index: Math.max(0, Math.min(out.length, mapped)) };
 }
-function readBlockTextAndCaret(block, range) {
+function readBlockTextAndCaret(block, range2) {
   var _a;
-  if (!block || !range || !range.startContainer) return null;
+  if (!block || !range2 || !range2.startContainer) return null;
   let raw = "";
   let rawCaret = -1;
   const ownTextOnly = ((_a = block.tagName) == null ? void 0 : _a.toUpperCase()) === "LI";
   const visit = (node) => {
     var _a2;
     if (node.nodeType === TEXT_NODE) {
-      if (node === range.startContainer) {
-        rawCaret = raw.length + Math.max(0, range.startOffset);
+      if (node === range2.startContainer) {
+        rawCaret = raw.length + Math.max(0, range2.startOffset);
       }
       raw += node.nodeValue || "";
       return;
     }
     if (node.nodeType !== ELEMENT_NODE) return;
     const children = node.childNodes;
-    if (node === range.startContainer) {
+    if (node === range2.startContainer) {
       let index = 0;
-      const limit = Math.min(range.startOffset, children ? children.length : 0);
+      const limit = Math.min(range2.startOffset, children ? children.length : 0);
       while (index < limit) {
         visit(children[index]);
         index++;
@@ -4825,231 +5935,87 @@ function computeOccurrenceOrdinal(blockText, caret, snippet) {
   }
   return { ordinal: best, total: positions.length, caret };
 }
-function getSelectedOccurrence(block, range, snippet) {
-  const read = readBlockTextAndCaret(block, range);
-  if (!read) return null;
-  return computeOccurrenceOrdinal(read.text, read.caret, snippet);
+function getSelectedOccurrence(block, range2, snippet) {
+  const read2 = readBlockTextAndCaret(block, range2);
+  if (!read2) return null;
+  return computeOccurrenceOrdinal(read2.text, read2.caret, snippet);
 }
+
+// src/utils/highlightWriter.ts
+init_colors();
+init_highlights();
 
 // src/utils/inlineMarkdown.ts
 init_colors();
-var PUNCTUATION = /[\p{P}\p{S}]/u;
-var WHITESPACE = /\s/u;
-var ESCAPABLE = /[!-/:-@[-`{-~]/;
+init_inlineParser();
+var REMOVED = "\uE010";
+var WHITESPACE = /[\s\ue010]/u;
 var WORD = /[\p{L}\p{N}]/u;
-var DELIMITER_CHARS = /* @__PURE__ */ new Set(["*", "_", "~", "="]);
-var isSpace = (ch) => ch === void 0 || WHITESPACE.test(ch);
-var isPunct = (ch) => ch !== void 0 && PUNCTUATION.test(ch);
-function scan(text, paired = []) {
-  const n = text.length;
-  const opaque = new Array(n).fill(false);
-  for (const k of paired) if (k >= 0 && k < n) opaque[k] = true;
-  const scope = new Array(n).fill(0);
-  const atoms = [];
-  const atom = (from, to) => {
-    for (let k = from; k < to && k < n; k++) opaque[k] = true;
-    atoms.push([from, Math.min(to, n)]);
+var asPair = (wrapper) => ({
+  char: "",
+  open: [wrapper.start, wrapper.textStart],
+  close: [wrapper.textEnd, wrapper.end]
+});
+function structure(line, context) {
+  const scanned = scan(line, context);
+  return {
+    // The text of an inline footnote shows elsewhere: it goes whole too.
+    atoms: [...scanned.atoms, ...scanned.notes.map((note) => [note.start, note.end])],
+    wrappers: [
+      ...emphasisPairs(line, context, scanned),
+      ...scanned.links.map(asPair),
+      ...scanned.elements.map(asPair)
+    ],
+    links: scanned.links,
+    brackets: scanned.brackets,
+    addresses: scanned.addresses
   };
-  let i = 0;
-  while (i < n) {
-    const ch = text[i];
-    if (ch === "\\" && i + 1 < n && ESCAPABLE.test(text[i + 1])) {
-      atom(i, i + 2);
-      i += 2;
-      continue;
-    }
-    if (ch === "`") {
-      let runEnd = i;
-      while (runEnd < n && text[runEnd] === "`") runEnd++;
-      const length = runEnd - i;
-      let close = -1;
-      let j = runEnd;
-      while (j < n) {
-        if (text[j] === "`") {
-          let k = j;
-          while (k < n && text[k] === "`") k++;
-          if (k - j === length) {
-            close = j;
-            break;
-          }
-          j = k;
-        } else {
-          j++;
-        }
+}
+function withMarkup(line, start, end, context = {}) {
+  const { atoms, wrappers } = structure(line, context);
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const [a, b] of atoms) {
+      if (a < start && start < b || a < end && end < b) {
+        start = Math.min(start, a);
+        end = Math.max(end, b);
+        changed = true;
       }
-      if (close >= 0) {
-        atom(i, close + length);
-        i = close + length;
-      } else {
-        for (let k = i; k < runEnd; k++) opaque[k] = true;
-        i = runEnd;
-      }
-      continue;
     }
-    i++;
+    for (const { open, close } of wrappers) {
+      if (open[1] < start || close[0] > end || open[0] >= start && close[1] <= end) continue;
+      if (open[1] > end || close[0] < start) continue;
+      if (open[1] > start && open[0] < start) continue;
+      start = Math.min(start, open[0]);
+      end = Math.max(end, close[1]);
+      changed = true;
+    }
   }
-  const mark = (pattern, group = 0) => {
-    for (const m of text.matchAll(pattern)) {
-      const start = m.index + (group ? m[0].indexOf(m[group]) : 0);
-      const length = group ? m[group].length : m[0].length;
-      if (opaque[start]) continue;
-      atom(start, start + length);
-    }
+  return [start, end];
+}
+function highlightSegments(line, start, end, context = {}) {
+  var _a;
+  const { atoms, wrappers, links, brackets, addresses } = structure(line, context);
+  const cut = new Set([...(_a = context.paired) != null ? _a : []].filter((k) => k >= start && k < end));
+  const leaveOut = (from, to) => {
+    for (let k = Math.max(from, start); k < Math.min(to, end); k++) cut.add(k);
   };
-  mark(/!?\[\[(?:[^\]\n]|\](?!\]))*\]\]/g);
-  mark(/%%[\s\S]*?%%/g);
-  mark(/!\[[^\]\n]*\]\([^)\n]*\)/g);
-  mark(/<[A-Za-z/!][^<>\n]*>/g);
-  mark(/\bhttps?:\/\/[^\s<>()]+/g);
-  mark(/\[\^[^\]\n]+\]/g);
-  mark(/\$\$[^$]+\$\$/g);
-  mark(/\$(?=\S)[^$\n]*\S\$(?!\d)|\$\S\$(?!\d)/g);
-  mark(/(?:^|\s)(#[\p{L}\p{N}_/-]*[\p{L}_/-][\p{L}\p{N}_/-]*)/gu, 1);
-  mark(/\s\^[A-Za-z0-9-]+$/g);
-  const links = [];
-  let scopeId = 0;
-  for (const m of text.matchAll(/\[([^\]\n]*)\]\(([^)\n]*)\)/g)) {
-    if (opaque[m.index]) continue;
-    scopeId++;
-    const textStart = m.index + 1;
-    const textEnd = textStart + m[1].length;
-    const end = m.index + m[0].length;
-    for (let k = textStart; k < textEnd; k++) scope[k] = scopeId;
-    opaque[m.index] = true;
-    for (let k = textEnd; k < end; k++) opaque[k] = true;
-    atoms.push([textEnd, end]);
-    links.push({ start: m.index, textStart, textEnd, end });
-  }
-  const brackets = [];
-  const stack = [];
-  for (let k = 0; k < n; k++) {
-    if (opaque[k]) continue;
-    if (text[k] === "[") stack.push(k);
-    else if (text[k] === "]") {
-      const open = stack.pop();
-      if (open !== void 0) brackets.push([open, k]);
-    }
-  }
-  return { opaque, scope, atoms, links, brackets };
-}
-function delimiterRuns(text, opaque, scope) {
-  const runs = [];
-  let i = 0;
-  while (i < text.length) {
-    const ch = text[i];
-    if (opaque[i] || !DELIMITER_CHARS.has(ch)) {
-      i++;
-      continue;
-    }
-    let end = i;
-    while (end < text.length && text[end] === ch && !opaque[end] && scope[end] === scope[i]) end++;
-    const before = text[i - 1];
-    const after = text[end];
-    const leftFlanking = !isSpace(after) && (!isPunct(after) || isSpace(before) || isPunct(before));
-    const rightFlanking = !isSpace(before) && (!isPunct(before) || isSpace(after) || isPunct(after));
-    let canOpen = leftFlanking;
-    let canClose = rightFlanking;
-    if (ch === "_") {
-      canOpen = leftFlanking && (!rightFlanking || isPunct(before));
-      canClose = rightFlanking && (!leftFlanking || isPunct(after));
-    }
-    const length = end - i;
-    if ((ch === "~" || ch === "=") && length !== 2) {
-      canOpen = false;
-      canClose = false;
-    }
-    runs.push({
-      char: ch,
-      start: i,
-      end,
-      length,
-      originalLength: length,
-      canOpen,
-      canClose,
-      active: true,
-      scope: scope[i]
-    });
-    i = end;
-  }
-  return runs;
-}
-function analyse(text, scanned = scan(text)) {
-  const runs = delimiterRuns(text, scanned.opaque, scanned.scope);
-  const pairs = [];
-  for (let ci = 0; ci < runs.length; ci++) {
-    const closer = runs[ci];
-    if (!closer.canClose) continue;
-    while (closer.length > 0) {
-      let found = -1;
-      for (let oi = ci - 1; oi >= 0; oi--) {
-        const opener2 = runs[oi];
-        if (!opener2.active || opener2.length === 0 || !opener2.canOpen) continue;
-        if (opener2.char !== closer.char || opener2.scope !== closer.scope) continue;
-        if (closer.char === "*" || closer.char === "_") {
-          const both = opener2.canClose || closer.canOpen;
-          const sum = opener2.originalLength + closer.originalLength;
-          if (both && sum % 3 === 0 && !(opener2.originalLength % 3 === 0 && closer.originalLength % 3 === 0)) {
-            continue;
-          }
-        } else if (opener2.length !== closer.length) {
-          continue;
-        }
-        found = oi;
-        break;
-      }
-      if (found < 0) break;
-      const opener = runs[found];
-      const use = closer.char === "*" || closer.char === "_" ? opener.length >= 2 && closer.length >= 2 ? 2 : 1 : closer.length;
-      pairs.push({
-        char: closer.char,
-        open: [opener.end - use, opener.end],
-        close: [closer.start, closer.start + use]
-      });
-      opener.end -= use;
-      opener.length -= use;
-      closer.start += use;
-      closer.length -= use;
-      for (let k = found + 1; k < ci; k++) runs[k].active = false;
-    }
-  }
-  const unpaired = runs.some((run) => run.length > 0 && (run.canOpen || run.canClose));
-  return { pairs, unpaired };
-}
-function emphasisPairs(text) {
-  return analyse(text).pairs;
-}
-function hasUnpairedDelimiter(text, paired = []) {
-  return analyse(text, scan(text, paired)).unpaired;
-}
-function highlightSegments(line, start, end, paired = []) {
-  const scanned = scan(line, paired);
-  const { pairs } = analyse(line, scanned);
-  const cut = new Set(paired.filter((k) => k >= start && k < end));
-  const cutPartial = (from, to, parts) => {
-    const overlaps = from < end && to > start;
-    const contains = start <= from && to <= end;
-    if (!overlaps || contains) return;
-    for (const [a, b] of parts) {
-      for (let k = a; k < b; k++) if (k >= start && k < end) cut.add(k);
-    }
+  const cutPartial = ({ open, close }) => {
+    const overlaps = open[0] < end && close[1] > start;
+    if (!overlaps || start <= open[0] && close[1] <= end) return;
+    leaveOut(...open);
+    leaveOut(...close);
   };
-  for (const pair of pairs) cutPartial(pair.open[0], pair.close[1], [pair.open, pair.close]);
-  for (const [open, close] of scanned.brackets) {
-    cutPartial(open, close + 1, [
-      [open, open + 1],
-      [close, close + 1]
-    ]);
+  wrappers.forEach(cutPartial);
+  for (const [open, close] of brackets) cutPartial({ open: [open, open + 1], close: [close, close + 1] });
+  for (const [a, b] of atoms) if (/\S==/.test(line.slice(a, b))) leaveOut(a, b);
+  for (const link of links) {
+    if (!line.slice(link.textEnd, link.end).includes("==")) continue;
+    leaveOut(link.start, link.textStart);
+    leaveOut(link.textEnd, link.end);
   }
-  for (const link of scanned.links) {
-    if (start >= link.textStart && end <= link.textEnd) continue;
-    cutPartial(link.start, link.end, [
-      [link.start, link.textStart],
-      [link.textEnd, link.end]
-    ]);
-  }
-  let segments = [];
-  let i = start;
-  while (i < end) {
+  const segments = [];
+  for (let i = start; i < end; ) {
     if (cut.has(i)) {
       i++;
       continue;
@@ -5058,10 +6024,11 @@ function highlightSegments(line, start, end, paired = []) {
     while (j < end && !cut.has(j)) j++;
     let a = i;
     let b = j;
-    for (const [x, y] of scanned.atoms) {
-      if (x < a && a < y) a = x >= start ? x : y;
-      if (x < b && b < y) b = y <= end ? y : x;
+    for (const [x, y] of atoms) {
+      if (x < a && a < y) a = x >= start && !cut.has(x) ? x : y;
+      if (x < b && b < y) b = y <= end && !cut.has(y - 1) ? y : x;
     }
+    for (const address of addresses) if (address.end <= a && a < address.tail) a = Math.min(address.tail, b);
     while (a < b && WHITESPACE.test(line[a])) a++;
     while (b > a && WHITESPACE.test(line[b - 1])) b--;
     if (a < b) segments.push([a, b]);
@@ -5071,106 +6038,471 @@ function highlightSegments(line, start, end, paired = []) {
   const joined = [];
   for (const s of segments) {
     const last = joined[joined.length - 1];
-    if (last && s[0] <= last[1]) last[1] = Math.max(last[1], s[1]);
+    if (last && s[0] < last[1]) last[1] = Math.max(last[1], s[1]);
     else joined.push([s[0], s[1]]);
   }
-  segments = joined;
   const hasWord = (s) => WORD.test(line.slice(s[0], s[1]));
-  if (segments.some(hasWord)) return segments.filter(hasWord);
-  return segments;
+  return joined.some(hasWord) ? joined.filter(hasWord) : joined;
 }
-function applySegments(line, segments, open, close, insert = null) {
-  const events = [];
-  if (insert == null ? void 0 : insert.text) events.push({ at: insert.at, text: insert.text, marker: -1 });
-  segments.forEach(([a, b], index) => {
-    events.push({ at: a, text: open, marker: index * 2 });
-    events.push({ at: b, text: close, marker: index * 2 + 1 });
-  });
-  events.sort((x, y) => x.at - y.at || (x.marker === -1 ? -1 : y.marker === -1 ? 1 : 0));
-  let out = "";
-  const origin = [];
-  const markerOf = [];
+function applySegments(line, segments, open, insert, real) {
+  const written = { text: "", origin: [], marker: [] };
   const push = (text, from, marker) => {
     for (let k = 0; k < text.length; k++) {
-      out += text[k];
-      origin.push(from >= 0 ? from + k : -1);
-      markerOf.push(marker);
+      written.text += text[k];
+      written.origin.push(from >= 0 ? from + k : -1);
+      written.marker.push(marker);
     }
   };
-  let cursor = 0;
-  for (const event of events) {
-    push(line.slice(cursor, event.at), cursor, -1);
-    push(event.text, -1, event.marker);
-    cursor = event.at;
-  }
-  push(line.slice(cursor), cursor, -1);
-  const inserted = [];
-  for (let k = 0; k < out.length; k++) {
-    if (markerOf[k] >= 0 && markerOf[k] !== markerOf[k - 1] && out.startsWith("==", k)) inserted.push(k);
-  }
-  return {
-    text: out,
-    valid: pairsPreserved(line, out, origin, markerOf, segments.length),
-    inserted,
-    origin
-  };
-}
-function pairsPreserved(line, out, origin, markerOf, count) {
-  const before = emphasisPairs(line);
-  const after = emphasisPairs(out);
-  if (after.length !== before.length + count) return false;
-  const key = (p) => `${p.char}:${p.open[0]}:${p.open[1]}:${p.close[0]}:${p.close[1]}`;
-  const expected = new Set(before.map(key));
-  let markers = 0;
-  for (const pair of after) {
-    const o = [origin[pair.open[0]], origin[pair.open[1] - 1], origin[pair.close[0]], origin[pair.close[1] - 1]];
-    if (o.every((x) => x >= 0)) {
-      const mapped = key({ char: pair.char, open: [o[0], o[1] + 1], close: [o[2], o[3] + 1] });
-      if (!expected.delete(mapped)) return false;
-      continue;
+  const touching = /* @__PURE__ */ new Set();
+  const escapes = /* @__PURE__ */ new Set();
+  for (const m of line.matchAll(/\\[!-/:-@[-`{-~]/g)) if (line[m.index + 1] === "=") escapes.add(m.index);
+  const touch = (k, step) => {
+    for (; line[k] === "=" && !real.has(k); k += step) {
+      touching.add(k);
+      if (escapes.has(k - 1)) return;
     }
-    const m = markerOf[pair.open[0]];
-    if (pair.char !== "=" || m < 0 || m % 2 !== 0 || markerOf[pair.open[1] - 1] !== m) return false;
-    if (markerOf[pair.close[0]] !== m + 1 || markerOf[pair.close[1] - 1] !== m + 1) return false;
-    markers++;
+  };
+  for (const [a, b] of segments) {
+    touch(a - 1, -1);
+    if (line.startsWith("==", a)) touch(a, 1);
+    touch(b - 1, -1);
   }
-  return expected.size === 0 && markers === count;
+  for (let k = 0; k <= line.length; k++) {
+    segments.forEach(([, b], index) => {
+      if (b === k) push("==", -1, index * 2 + 1);
+    });
+    if ((insert == null ? void 0 : insert.text) && insert.at === k) push(insert.text, -1, -1);
+    segments.forEach(([a], index) => {
+      if (a === k) push(open, -1, index * 2);
+    });
+    if (k === line.length) break;
+    if (line[k] === REMOVED) continue;
+    if (escapes.has(k) && touching.has(k + 1)) continue;
+    if (touching.has(k)) push("&#61;", -1, -1);
+    else push(line[k], k, -1);
+  }
+  return written;
 }
-function protectMarkers(line, result) {
-  const real = new Set(highlightMarkerPairs(line).flatMap((pair) => [pair.open, pair.close]));
-  let text = result.text;
-  let inserted = new Set(result.inserted);
-  const origin = [...result.origin];
-  for (let guard = 0; guard < 20; guard++) {
-    const mixed = highlightMarkerPairs(text).find((pair) => inserted.has(pair.open) !== inserted.has(pair.close));
+function protectMarkers(line, written, real, context) {
+  var _a, _b;
+  const splice = (at, length, text) => {
+    written.text = written.text.slice(0, at) + text + written.text.slice(at + length);
+    const none = Array.from(text, () => -1);
+    written.origin.splice(at, length, ...none);
+    written.marker.splice(at, length, ...none);
+  };
+  for (let guard = 0; guard < 50; guard++) {
+    const own = (k) => written.marker[k] >= 0;
+    const mixed = highlightMarkerPairs(written.text).find((pair) => own(pair.open) !== own(pair.close));
     if (!mixed) break;
-    const stray = inserted.has(mixed.open) ? mixed.close : mixed.open;
-    if (origin[stray] < 0 || real.has(origin[stray])) break;
-    text = `${text.slice(0, stray)}\\${text.slice(stray)}`;
-    origin.splice(stray, 0, -1);
-    inserted = new Set([...inserted].map((k) => k >= stray ? k + 1 : k));
+    const stray = own(mixed.open) ? mixed.close : mixed.open;
+    if (written.origin[stray] < 0 || real.has(written.origin[stray])) break;
+    const slashes = (_b = (_a = written.text.slice(0, stray).match(/\\*$/)) == null ? void 0 : _a[0].length) != null ? _b : 0;
+    if (slashes % 2) splice(stray - 1, 3, "\\=\\=");
+    else splice(stray, 2, "\\=\\=");
   }
-  return text;
+  const { key, pairs } = pairsOf(line, context);
+  const paired = new Set(pairs.flatMap(({ open, close }) => [...range(...open), ...range(...close)]));
+  for (let guard = 0; guard < 50; guard++) {
+    const wrong = pairsOf(written.text, contextOf(written, context)).pairs.find(
+      (pair) => pair.char !== "=" && !pairs.some((own) => key(own) === key(pair, written.origin)) && written.origin[pair.open[0]] >= 0
+    );
+    if (!wrong) break;
+    const [a, b] = wrong.close;
+    const [c, d] = wrong.open;
+    const strays = [...range(a, b).reverse(), ...range(c, d).reverse()].filter(
+      (k) => !paired.has(written.origin[k])
+    );
+    if (!strays.length) break;
+    for (const k of strays) {
+      written.text = `${written.text.slice(0, k)}\\${written.text.slice(k)}`;
+      written.origin.splice(k, 0, -1);
+      written.marker.splice(k, 0, -1);
+    }
+  }
 }
-function highlightInLine(line, start, end, open, insert, whole = false, crossLine = []) {
-  const outside = new Set(crossLine);
-  while (start < end && (outside.has(start) || WHITESPACE.test(line[start]))) start++;
-  while (end > start && (outside.has(end - 1) || WHITESPACE.test(line[end - 1]))) end--;
-  if (start >= end) return line;
+var range = (from, to) => Array.from({ length: to - from }, (_, k) => from + k);
+function contextOf({ origin }, context) {
+  const paired = /* @__PURE__ */ new Set();
+  if (context.paired) origin.forEach((from, k) => {
+    var _a;
+    return ((_a = context.paired) == null ? void 0 : _a.has(from)) && paired.add(k);
+  });
+  return { ...context, paired };
+}
+function pairsOf(text, context) {
+  const key = ({ char, open, close }, origin) => origin ? `${char}:${origin[open[0]]}:${origin[close[0]]}` : `${char}:${open[0]}:${close[0]}`;
+  return { key, pairs: emphasisPairs(text, context) };
+}
+function pairsPreserved(line, written, count2, context) {
+  const { text, origin, marker } = written;
+  const { key, pairs } = pairsOf(line, context);
+  const expected = new Set(pairs.map((pair) => key(pair)));
+  let markers = 0;
+  for (const pair of emphasisPairs(text, contextOf(written, context))) {
+    const m = marker[pair.open[0]];
+    if (m >= 0) {
+      if (pair.char !== "=" || m % 2 !== 0 || marker[pair.close[0]] !== m + 1) return false;
+      markers++;
+    } else if (!expected.delete(key(pair, origin))) return false;
+  }
+  return expected.size === 0 && markers === count2;
+}
+function tagPosition(line, start, context) {
+  var _a, _b, _c;
+  const { atoms, wrappers, links, addresses } = structure(line, context);
   let at = start;
-  for (const [x, y] of scan(line).atoms) if (x < at && at < y && y <= end) at = y;
-  const tag = insert ? { at, text: insert } : null;
-  const wrapAll = () => applySegments(line, [[start, end]], open, "==", tag);
-  const chosen = (() => {
-    if (whole || hasUnpairedDelimiter(line, crossLine)) return wrapAll();
-    const segments = highlightSegments(line, start, end, crossLine);
-    if (segments.length === 0) return wrapAll();
-    const split = applySegments(line, segments, open, "==", tag);
-    if (split.valid) return split;
-    const fallback = wrapAll();
-    return fallback.valid ? fallback : split;
-  })();
-  return protectMarkers(line, chosen);
+  while (at > 0) {
+    const around = (_c = (_a = links.find((link) => link.start < at && at < link.end)) == null ? void 0 : _a.start) != null ? _c : (_b = atoms.find(([a, b]) => a < at && at < b)) == null ? void 0 : _b[0];
+    if (around !== void 0) at = around;
+    else if (/\s/.test(line[at - 1]) || wrappers.some(({ char, open, close }) => char !== "=" && open[1] === at || close[1] === at) || // After an address, or another tag, it would be part of it.
+    atoms.some(([a, b]) => b === at && line[a] !== "#" && !addresses.some((address) => address.end === b))) {
+      break;
+    } else at--;
+  }
+  return at;
+}
+function highlightInLine(line, start, end, open, insert, context = {}, tagBefore = Infinity) {
+  while (start < end && WHITESPACE.test(line[start])) start++;
+  while (end > start && WHITESPACE.test(line[end - 1])) end--;
+  const segments = highlightSegments(line, start, end, context);
+  if (!segments.length) return line;
+  const tag = insert ? { at: tagPosition(line, Math.min(segments[0][0], tagBefore), context), text: insert } : null;
+  const real = new Set(highlightMarkerPairs(line).flatMap(({ open: a, close: b }) => [a, a + 1, b, b + 1]));
+  const write = (parts) => {
+    const written = applySegments(line, parts, open, tag, real);
+    protectMarkers(line, written, real, context);
+    return { text: written.text, valid: pairsPreserved(line, written, parts.length, context) };
+  };
+  const split = write(segments);
+  if (split.valid) return split.text;
+  const apart = segments.flatMap(([a, b]) => {
+    const parts = [];
+    let from = a;
+    for (let k = a; k <= b; k++) {
+      if (k < b && line[k] !== REMOVED) continue;
+      if (line.slice(from, k).trim()) parts.push([from, k]);
+      from = k + 1;
+    }
+    return parts;
+  });
+  const joined = apart.length > segments.length ? write(apart) : split;
+  if (joined.valid) return joined.text;
+  if (range(start, end).some((k) => {
+    var _a;
+    return (_a = context.paired) == null ? void 0 : _a.has(k);
+  })) return split.text;
+  const whole = write([[start, end]]);
+  return whole.valid ? whole.text : split.text;
+}
+
+// src/utils/highlightWriter.ts
+init_inlineParser();
+init_visibleSource();
+function selectedCharacters(note, spans) {
+  const defines = (at) => note.definitions.find((d) => at >= d.start && at < d.end);
+  return spans.flatMap(({ start, end }) => {
+    const inline = note.footnotes.find((own) => own.inline && start >= own.start && end <= own.end);
+    if (inline) return between(inline.characters, start, end);
+    if (defines(start)) return between(note.characters, start, end);
+    const all = between(note.characters, start, end);
+    const skipped = note.definitions.filter((d) => d.start < end && d.end > start);
+    return skipped.length ? all.filter((c) => !skipped.some((d) => c.start >= d.start && c.start < d.end)) : all;
+  });
+}
+function highlightable(raw, spans) {
+  const text = selectedCharacters(readNote(raw), spans).filter((c) => !c.fixed && c.char !== MEDIA_MARK);
+  if (!text.some((c) => c.char !== FOOTNOTE_MARK)) return null;
+  return { start: text[0].start, end: text[text.length - 1].end };
+}
+function referencePosition(raw, end) {
+  var _a;
+  const note = readNote(raw);
+  const index = note.lines.findIndex((own) => own.start < end && end <= own.end);
+  if (index < 0) return end;
+  const line = note.lines[index];
+  const within = line.row ? cellAt(raw, line, end - 1) : { start: line.content, end: line.end };
+  const { start, text } = (_a = paragraphAt(raw, note, index)) != null ? _a : {
+    start: within.start,
+    text: raw.slice(within.start, within.end)
+  };
+  const { atoms, links, notes, addresses } = scan(text, { references: note.references });
+  const whole = [
+    ...atoms.map(([a, b]) => [a + 1, b]),
+    ...[...links, ...notes].map((own) => [own.textStart, own.end]),
+    // Straight after an address it would be read as part of it.
+    ...addresses.map((own) => [own.start + 1, own.tail])
+  ];
+  let at = end - start;
+  for (let moved = true; moved; ) {
+    moved = false;
+    for (const [a, b] of whole) {
+      if (a > at || at >= b) continue;
+      at = b;
+      moved = true;
+    }
+    while (at > 0 && at < text.length && text[at] === text[at - 1] && "*_=~".includes(text[at])) {
+      at++;
+      moved = true;
+    }
+  }
+  return start + at;
+}
+function cellAt(raw, line, at) {
+  let start = line.content;
+  for (let k = line.content; k < line.end; k++) {
+    if (raw[k] === "\\") k++;
+    else if (raw[k] === "|") {
+      if (k >= at) return { start, end: k };
+      start = k + 1;
+    }
+  }
+  return { start, end: line.end };
+}
+function unitsOf(raw, note, characters) {
+  const units = /* @__PURE__ */ new Map();
+  let index = 0;
+  for (const { start, end } of characters) {
+    if (note.lines[index].start > start) index = 0;
+    while (index + 1 < note.lines.length && note.lines[index + 1].start <= start) index++;
+    const line = note.lines[index];
+    const inline = note.footnotes.find((own) => own.inline && start >= own.start && end <= own.end);
+    const span = inline != null ? inline : line.row ? cellAt(raw, line, start) : { start: line.content, end: line.end };
+    const unit = units.get(span.start);
+    if (!unit) units.set(span.start, { start: span.start, end: span.end, from: start, to: end, line: index });
+    else {
+      unit.from = Math.min(unit.from, start);
+      unit.to = Math.max(unit.to, end);
+    }
+  }
+  return [...units.values()].sort((a, b) => a.start - b.start);
+}
+function paragraphAt(raw, note, index) {
+  let first = index;
+  while (first > 0 && !note.lines[first].opens && note.lines[first - 1].text) first--;
+  let last = index;
+  while (last + 1 < note.lines.length && note.lines[last + 1].text && !note.lines[last + 1].opens) last++;
+  if (first === last || note.lines[index].row) return null;
+  const start = note.lines[first].content;
+  let text = "";
+  for (let k = first; k <= last; k++) {
+    const line = note.lines[k];
+    text += (k > first ? "\n" : "").padEnd(line.content - start - text.length, " ");
+    text += raw.slice(line.content, line.end);
+  }
+  return { start, text };
+}
+function acrossLines(raw, note, index) {
+  const paired = /* @__PURE__ */ new Set();
+  const marks = [];
+  const links = [];
+  const paragraph = paragraphAt(raw, note, index);
+  if (!paragraph) return { paired, marks, links };
+  const { start, text } = paragraph;
+  const context = { references: note.references };
+  const scanned = scan(text, context);
+  const leave = (a, b) => {
+    for (let k = a; k < b; k++) paired.add(start + k);
+  };
+  for (const own of [...scanned.links, ...scanned.elements]) {
+    if (!text.slice(own.start, own.end).includes("\n")) continue;
+    leave(own.start, own.textStart);
+    leave(own.textEnd, own.end);
+  }
+  for (const own of scanned.links) {
+    if (text.slice(own.start, own.end).includes("\n"))
+      links.push({ start: start + own.start, end: start + own.end });
+  }
+  for (const [a, b] of scanned.atoms) if (text.slice(a, b).includes("\n")) leave(a, b);
+  for (const own of scanned.notes) if (text.slice(own.start, own.end).includes("\n")) leave(own.start, own.end);
+  for (const pair of emphasisPairs(text, context, scanned)) {
+    if (!text.slice(pair.open[1], pair.close[0]).includes("\n")) continue;
+    leave(...pair.open);
+    leave(...pair.close);
+    if (pair.char !== "=") continue;
+    const { color, length } = colorAt(text, pair.open[1]);
+    marks.push({
+      start: start + pair.open[0],
+      end: start + pair.close[1],
+      openEnd: start + pair.open[1] + length,
+      color
+    });
+  }
+  return { paired, marks, links };
+}
+function writeHighlights(raw, spans, options) {
+  const note = readNote(raw);
+  if (spans.some((span) => inlineNoteAt(note, span) >= 0)) return writeWithNotes(raw, spans, options);
+  return writeSpans(raw, spans, options);
+}
+function inlineNoteAt(note, { start, end }) {
+  return note.footnotes.findIndex((own) => own.inline && start >= own.start && end <= own.end);
+}
+var spanStart = (footnote) => {
+  var _a;
+  return (_a = footnote == null ? void 0 : footnote.start) != null ? _a : 0;
+};
+function placeOf(note, span) {
+  const footnote = inlineNoteAt(note, span);
+  const list = footnote < 0 ? note.characters : note.footnotes[footnote].characters;
+  const from = list.findIndex((c) => c.start >= span.start);
+  let to = from;
+  while (to + 1 < list.length && list[to + 1].start < span.end) to++;
+  return from < 0 ? null : { footnote, from, to };
+}
+function spanOf(note, { footnote, from, to }) {
+  const list = footnote < 0 ? note.characters : note.footnotes[footnote].characters;
+  return { start: list[from].start, end: list[to].end };
+}
+function writeWithNotes(raw, spans, options) {
+  var _a, _b, _c, _d;
+  const note = readNote(raw);
+  const { highlights } = parseHighlights(raw);
+  const around = [];
+  const inner = [];
+  const rest = [];
+  for (const span of spans) {
+    const place = placeOf(note, span);
+    if (!place) continue;
+    (place.footnote < 0 ? rest : inner).push(place);
+    if (place.footnote < 0) continue;
+    const own = note.footnotes[place.footnote];
+    const outer = highlights.find((h) => h.start < own.start && h.end > own.end);
+    const outerPlace = outer && placeOf(note, { start: outer.innerStart, end: outer.innerEnd });
+    if (outerPlace) around.push({ place: outerPlace, color: outer.color });
+  }
+  let text = raw;
+  const at = (place) => spanOf(readNote(text), place);
+  for (const { place } of around) text = (_a = removeHighlights(text, [at(place)])) != null ? _a : text;
+  for (const place of inner) text = (_b = writeSpans(text, [at(place)], options)) != null ? _b : text;
+  for (const { place, color } of around) {
+    const marker = () => `==${color ? COLOR_EMOJI[color] : ""}`;
+    text = (_c = writeSpans(text, [at(place)], { marker, tags: "" })) != null ? _c : text;
+  }
+  if (rest.length) text = (_d = writeSpans(text, rest.map(at), options)) != null ? _d : text;
+  return text === raw ? null : text;
+}
+function writeSpans(raw, spans, options) {
+  const note = readNote(raw);
+  let characters = selectedCharacters(note, spans).filter((c) => !c.fixed && c.char !== MEDIA_MARK);
+  if (!characters.some((c) => c.char !== FOOTNOTE_MARK)) return null;
+  let merged;
+  const across = /* @__PURE__ */ new Map();
+  const readAcross = (units2) => {
+    for (const { line } of units2) if (!across.has(line)) across.set(line, acrossLines(raw, note, line));
+  };
+  let units = unitsOf(raw, note, characters);
+  readAcross(units);
+  const dropped = /* @__PURE__ */ new Set();
+  for (const { marks } of across.values()) {
+    for (const mark of marks) {
+      if (dropped.has(mark.start) || !characters.some((c) => c.start >= mark.start && c.end <= mark.end))
+        continue;
+      for (let k = mark.start; k < mark.openEnd; k++) dropped.add(k);
+      dropped.add(mark.end - 2).add(mark.end - 1);
+      merged != null ? merged : merged = mark.color;
+      characters = [
+        ...characters,
+        ...between(note.characters, mark.openEnd, mark.end - 2).filter(
+          (c) => !c.fixed && c.char !== MEDIA_MARK
+        )
+      ];
+    }
+  }
+  if (dropped.size) {
+    units = unitsOf(raw, note, characters);
+    readAcross(units);
+  }
+  const existing = parseHighlights(raw).highlights;
+  const edits = units.map((unit) => {
+    var _a, _b;
+    const text = raw.slice(unit.start, unit.end);
+    const paired = new Set([...(_b = (_a = across.get(unit.line)) == null ? void 0 : _a.paired) != null ? _b : []].map((k) => k - unit.start));
+    const context = { paired, references: note.references };
+    let [from, to] = withMarkup(text, unit.from - unit.start, unit.to - unit.start, context);
+    const own = existing.filter((h) => h.start >= unit.start && h.end <= unit.end).filter((h) => spanStart(note.footnotes[inlineNoteAt(note, h)]) <= unit.start).map((h) => ({ ...h, start: h.openTagStart - unit.start, end: h.closeTagEnd - unit.start }));
+    const taken = new Set([...dropped].map((k) => k - unit.start));
+    for (let changed = true; changed; ) {
+      changed = false;
+      for (const h of own) {
+        if (h.start >= to || h.end <= from || taken.has(h.start)) continue;
+        if (merged === void 0) merged = h.color;
+        for (let k = h.openTagStart; k < h.openTagEnd; k++) taken.add(k - unit.start);
+        for (let k = h.closeTagStart; k < h.closeTagEnd; k++) taken.add(k - unit.start);
+        from = Math.min(from, h.start);
+        to = Math.max(to, h.end);
+        changed = true;
+      }
+    }
+    return { unit, text, context, from, to, taken };
+  });
+  const marker = options.marker(merged);
+  let out = raw;
+  let tagged = -1;
+  const inserts = [];
+  const written = edits.map(({ unit, text, context, from, to, taken }) => {
+    var _a;
+    let bare = "";
+    const at = [];
+    for (let k = 0; k <= text.length; k++) {
+      at.push(bare.length);
+      if (k === text.length) break;
+      if (!taken.has(k)) bare += text[k];
+      else if (!taken.has(k - 1)) bare += REMOVED;
+    }
+    const paired = new Set(
+      [...context.paired].filter((k) => k >= 0 && k < text.length && !taken.has(k)).map((k) => at[k])
+    );
+    let tags = note.lines[unit.line].row && tagged === unit.line ? "" : options.tags;
+    tagged = unit.line;
+    const first = unit.start + from;
+    const link = tags && ((_a = across.get(unit.line)) == null ? void 0 : _a.links.find((own) => own.start < first && first < own.end));
+    let before;
+    if (link && link.start >= unit.start) before = at[link.start - unit.start];
+    else if (link) {
+      const home = note.lines.findIndex((own) => own.start <= link.start && link.start < own.end);
+      const { content, end } = note.lines[home];
+      if (!edits.some((edit) => edit.unit.line === home)) {
+        const place = content + tagPosition(raw.slice(content, end), link.start - content, {
+          references: note.references
+        });
+        if (!inserts.some((own) => own.start === place)) inserts.push({ start: place, end: place, text: tags });
+      }
+      tags = "";
+    }
+    return highlightInLine(bare, at[from], at[to], marker, tags, { ...context, paired }, before);
+  });
+  edits.forEach(({ unit }, k) => inserts.push({ start: unit.start, end: unit.end, text: written[k] }));
+  inserts.sort((a, b) => b.start - a.start);
+  for (const { start, end, text } of inserts) out = out.slice(0, start) + text + out.slice(end);
+  return out === raw && merged === void 0 ? null : out;
+}
+function removeHighlights(raw, spans) {
+  const note = readNote(raw);
+  const characters = selectedCharacters(note, spans);
+  const holder = (c) => note.footnotes[inlineNoteAt(note, c)];
+  const holders = new Map(characters.map((c) => [c, holder(c)]));
+  const touches = (start, end) => characters.some(
+    (c) => {
+      var _a, _b;
+      return c.start < end && c.end > start && !(start < ((_b = (_a = holders.get(c)) == null ? void 0 : _a.start) != null ? _b : start)) && !(c.char === FOOTNOTE_MARK && c.start < start);
+    }
+  );
+  const cuts = parseHighlights(raw).highlights.filter((h) => touches(h.start, h.end)).flatMap((h) => [
+    [h.openTagStart, h.openTagEnd],
+    [h.closeTagStart, h.closeTagEnd]
+  ]);
+  const seen = /* @__PURE__ */ new Set();
+  for (const { line } of unitsOf(raw, note, characters)) {
+    for (const mark of acrossLines(raw, note, line).marks) {
+      if (seen.has(mark.start) || !touches(mark.start, mark.end)) continue;
+      seen.add(mark.start);
+      cuts.push([mark.start, mark.openEnd], [mark.end - 2, mark.end]);
+    }
+  }
+  if (!cuts.length) return null;
+  cuts.sort((a, b) => b[0] - a[0]);
+  return cuts.reduce((text, [a, b]) => text.slice(0, a) + text.slice(b), raw);
 }
 
 // src/modals/ConfirmModal.ts
@@ -5300,15 +6632,23 @@ var HighlightEditModal = class extends import_obsidian11.Modal {
     this.annotationInput.oninput = (e) => {
       this.state.annotation = e.target.value;
     };
-    const footer = contentEl.createDiv({ cls: "modal-footer highlight-edit-footer" });
+    const footer = modalEl.createDiv({ cls: "modal-footer highlight-edit-footer" });
     const cancelBtn = footer.createEl("button", { text: "Cancel" });
     cancelBtn.onclick = () => this.close();
     const removeBtn = footer.createEl("button", { text: "Remove highlight" });
-    removeBtn.onclick = () => void this.applyEdits({ remove: true });
+    removeBtn.onclick = () => void this.applyEdits("highlight");
+    const extras = extrasOf(highlight);
+    if (extras.length) {
+      const removeAllBtn = footer.createEl("button", { text: "Remove all" });
+      (0, import_obsidian11.setTooltip)(removeAllBtn, `Remove ${joinWords(["highlight", ...extras])}`);
+      removeAllBtn.onclick = () => void this.applyEdits("all");
+    }
     const applyBtn = footer.createEl("button", { text: "Apply", cls: "mod-cta" });
-    applyBtn.onclick = () => void this.applyEdits({ remove: false });
+    applyBtn.onclick = () => void this.applyEdits();
+    keepAboveKeyboard(this);
   }
-  async applyEdits({ remove }) {
+  /** Apply what the dialog holds, or remove the highlight, alone or with its tags and annotation. */
+  async applyEdits(remove) {
     try {
       await this.plugin.saveUndoState(this.file);
       const finalRaw = await this.app.vault.process(this.file, (data) => {
@@ -5318,10 +6658,8 @@ var HighlightEditModal = class extends import_obsidian11.Modal {
         if (!highlight) {
           throw new Error("Highlight not found (it may have moved).");
         }
-        if (remove) {
-          raw = removeHighlightFromRaw(raw, highlight);
-          return raw;
-        }
+        if (remove === "all") return removeHighlightAndExtrasFromRaw(raw, highlight);
+        if (remove) return removeHighlightFromRaw(raw, highlight);
         raw = updateHighlightTagsInRaw(raw, highlight, this.state.tags);
         let updatedParsed = parseHighlights(raw);
         let updatedHighlight = findHighlightById(updatedParsed, highlight.id);
@@ -5342,7 +6680,8 @@ var HighlightEditModal = class extends import_obsidian11.Modal {
       await this.plugin.recordUndoResult(this.file, finalRaw);
       this.onApplied(finalRaw);
       this.close();
-      this.plugin.noticeWithUndo(remove ? "Highlight removed." : "Highlight updated.");
+      const removed = ["Highlight", ...remove === "all" ? extrasOf(this.highlight) : []];
+      this.plugin.noticeWithUndo(remove ? `${joinWords(removed)} removed.` : "Highlight updated.");
     } catch (err) {
       console.error(err);
       this.plugin.notify(err instanceof Error ? err.message : "Failed to update highlight.");
@@ -5355,6 +6694,7 @@ var HighlightEditModal = class extends import_obsidian11.Modal {
 
 // src/ui/HighlightTapHandler.ts
 var import_obsidian12 = require("obsidian");
+init_highlights();
 var TAPPABLE_CLASS = "reading-highlighter-tappable";
 var OWN_ACTION = "a, button, input, select, textarea, summary, audio, video";
 var DOUBLE_CLICK_MS = 250;
@@ -5451,11 +6791,18 @@ var HighlightTapHandler = class {
     menu.addItem(
       (item) => item.setTitle("Remove highlight").setIcon("trash-2").onClick(() => this.plugin.runAction(this.plugin.removeHighlight(file, highlight)))
     );
+    const extras = extrasOf(highlight);
+    if (extras.length) {
+      menu.addItem(
+        (item) => item.setTitle(`Remove all: ${joinWords(["highlight", ...extras])}`).setIcon("eraser").onClick(() => this.plugin.runAction(this.plugin.removeHighlight(file, highlight, true)))
+      );
+    }
     return menu;
   }
 };
 
 // src/main.ts
+var NOT_HIGHLIGHTABLE = "Obsidian cannot highlight that: it is code, HTML or an image.";
 var MAX_UNDO_STEPS = 20;
 var UNDO_NOTICE_MS = 3e3;
 var SMART_SELECTION_TAGS = /* @__PURE__ */ new Set(["P", "LI", "BLOCKQUOTE", "PRE", "H1", "H2", "H3", "H4", "H5", "H6", "TD", "TH"]);
@@ -5857,24 +7204,30 @@ var ReadingHighlighterPlugin = class extends import_obsidian13.Plugin {
   getSelectionContext(selectionSnapshot) {
     var _a;
     const view = this.getActiveReadingView();
-    const range = this.getSelectionRange(selectionSnapshot);
-    if (!view || !range) return null;
-    const blocks = this.getAllowedBlocksInRange(range, view.contentEl);
-    const fallbackBlock = this.getClosestAllowedBlock(range.commonAncestorContainer, view.contentEl);
+    const range2 = this.getSelectionRange(selectionSnapshot);
+    if (!view || !range2) return null;
+    const blocks = this.getAllowedBlocksInRange(range2, view.contentEl);
+    const fallbackBlock = this.getClosestAllowedBlock(range2.commonAncestorContainer, view.contentEl);
     const innermost = blocks.length === 1 && fallbackBlock && blocks[0].contains(fallbackBlock) ? fallbackBlock : null;
     const contextElement = innermost || blocks[0] || fallbackBlock || null;
     const rawSnippet = (selectionSnapshot == null ? void 0 : selectionSnapshot.text) || ((_a = this.selectionFor(view)) == null ? void 0 : _a.toString()) || "";
     let snippet = rawSnippet;
+    let covered = range2;
     if (this.settings.enableSmartParagraphSelection && blocks.length === 1 && contextElement) {
       const blockText = this.getElementText(contextElement);
       if (blockText) {
         snippet = blockText;
+        covered = contextElement.ownerDocument.createRange();
+        covered.selectNodeContents(contextElement);
+        const nested = contextElement.tagName === "LI" ? contextElement.querySelector("ul, ol") : null;
+        if (nested) covered.setEndBefore(nested);
       }
     }
     return {
       element: contextElement,
       blocks,
       snippet,
+      range: covered,
       text: contextElement ? this.getElementText(contextElement) : null
     };
   }
@@ -5888,14 +7241,14 @@ var ReadingHighlighterPlugin = class extends import_obsidian13.Plugin {
     }
     return selection.getRangeAt(0).cloneRange();
   }
-  getAllowedBlocksInRange(range, root) {
+  getAllowedBlocksInRange(range2, root) {
     if (!root) return [];
     const selector = Array.from(SMART_SELECTION_TAGS).map((tag) => tag.toLowerCase()).join(", ");
     const blocks = Array.from(root.querySelectorAll(selector)).filter((element) => {
       const text = this.getElementText(element);
       if (!text) return false;
       try {
-        return range.intersectsNode(element);
+        return range2.intersectsNode(element);
       } catch (e) {
         return false;
       }
@@ -5939,6 +7292,7 @@ var ReadingHighlighterPlugin = class extends import_obsidian13.Plugin {
     return ((source == null ? void 0 : source.innerText) || (source == null ? void 0 : source.textContent) || "").replace(/\s+/g, " ").trim();
   }
   buildSelectionRequest(view, selectionSnapshot) {
+    var _a;
     const sel = this.selectionFor(view);
     const selectionContext = this.getSelectionContext(selectionSnapshot);
     const snippet = (selectionContext == null ? void 0 : selectionContext.snippet) || (selectionSnapshot == null ? void 0 : selectionSnapshot.text) || (sel == null ? void 0 : sel.toString()) || "";
@@ -5950,7 +7304,7 @@ var ReadingHighlighterPlugin = class extends import_obsidian13.Plugin {
       snippet,
       contextElement,
       blocks: (selectionContext == null ? void 0 : selectionContext.blocks) || [],
-      range: this.getSelectionRange(selectionSnapshot),
+      range: (_a = selectionContext == null ? void 0 : selectionContext.range) != null ? _a : this.getSelectionRange(selectionSnapshot),
       contextText: contextElement ? this.getElementText(contextElement) : null,
       occurrenceIndex: this.getSelectionOccurrence(view, contextElement),
       withinBlock: this.getWithinBlockHint(contextElement, selectionSnapshot, snippet),
@@ -5968,9 +7322,9 @@ var ReadingHighlighterPlugin = class extends import_obsidian13.Plugin {
    */
   getWithinBlockHint(contextElement, selectionSnapshot, snippet) {
     if (!contextElement) return null;
-    const range = this.getSelectionRange(selectionSnapshot);
-    if (!range) return null;
-    return getSelectedOccurrence(contextElement, range, snippet);
+    const range2 = this.getSelectionRange(selectionSnapshot);
+    if (!range2) return null;
+    return getSelectedOccurrence(contextElement, range2, snippet);
   }
   getSelectionOccurrence(view, contextElement) {
     if (!contextElement) return 0;
@@ -5978,19 +7332,61 @@ var ReadingHighlighterPlugin = class extends import_obsidian13.Plugin {
     const tagName = contextElement.tagName.toLowerCase();
     const kind = this.blockKindOf(contextElement);
     const allElements = view.contentEl.querySelectorAll(tagName);
-    let count = 0;
+    let count2 = 0;
     let foundIndex = 0;
     for (let i = 0; i < allElements.length; i++) {
       const el = allElements[i];
       if (this.blockKindOf(el) === kind && this.getElementText(el) === contextText) {
         if (el === contextElement) {
-          foundIndex = count;
+          foundIndex = count2;
           break;
         }
-        count++;
+        count2++;
       }
     }
     return foundIndex;
+  }
+  /**
+   * Where the selection is in the source. Read off the rendered section when
+   * Obsidian says which lines it comes from; searched for otherwise, as when
+   * its text was typed into the recovery dialog.
+   */
+  async locateRequest(view, request) {
+    var _a;
+    return (_a = await this.locateRendered(request)) != null ? _a : await this.searchRequest(view, request);
+  }
+  /**
+   * The selection searched for in the source by its text. A guess, so it only
+   * counts when what it found reads as what was selected.
+   */
+  async searchRequest(view, request) {
+    const found = await this.logic.locateSelection(
+      view.file,
+      view,
+      request.snippet,
+      request.contextText,
+      request.occurrenceIndex,
+      request.withinBlock,
+      request.contextKind
+    );
+    return found && await this.readsAsSelected(found, request) ? found : null;
+  }
+  async readsAsSelected(found, request) {
+    if (!request.range) return true;
+    const raw = await this.app.vault.read(found.file);
+    return showsWords(raw, found.start, found.end, selectedWords(request.range));
+  }
+  async locateRendered(request) {
+    if (!request.range) return null;
+    const files = /* @__PURE__ */ new Map();
+    const found = await locateRange(request.range, async (path) => {
+      const file2 = this.app.vault.getAbstractFileByPath(path);
+      if (!(file2 instanceof import_obsidian13.TFile)) return null;
+      files.set(path, file2);
+      return this.app.vault.read(file2);
+    });
+    const file = found && files.get(found.path);
+    return found && file ? { ...found, file } : null;
   }
   async saveUndoState(file) {
     this.undoHistory = this.undoHistory.filter((entry) => entry.after !== void 0);
@@ -6088,15 +7484,15 @@ var ReadingHighlighterPlugin = class extends import_obsidian13.Plugin {
    * Blocks in the middle of a selection are covered entirely; the first and
    * last are usually partial.
    */
-  intersectRangeWithBlock(range, block) {
+  intersectRangeWithBlock(range2, block) {
     try {
       const blockRange = activeDocument.createRange();
       blockRange.selectNodeContents(block);
-      if (range.compareBoundaryPoints(Range.START_TO_START, blockRange) > 0) {
-        blockRange.setStart(range.startContainer, range.startOffset);
+      if (range2.compareBoundaryPoints(Range.START_TO_START, blockRange) > 0) {
+        blockRange.setStart(range2.startContainer, range2.startOffset);
       }
-      if (range.compareBoundaryPoints(Range.END_TO_END, blockRange) < 0) {
-        blockRange.setEnd(range.endContainer, range.endOffset);
+      if (range2.compareBoundaryPoints(Range.END_TO_END, blockRange) < 0) {
+        blockRange.setEnd(range2.endContainer, range2.endOffset);
       }
       return blockRange.collapsed ? null : blockRange;
     } catch (e) {
@@ -6106,8 +7502,8 @@ var ReadingHighlighterPlugin = class extends import_obsidian13.Plugin {
   /**
    * Locate the portion of the selection that lies in `block`.
    */
-  async locateBlockPortion(view, range, block, after = null) {
-    const blockRange = this.intersectRangeWithBlock(range, block);
+  async locateBlockPortion(view, range2, block, after = null) {
+    const blockRange = this.intersectRangeWithBlock(range2, block);
     if (!blockRange) return null;
     const snippet = blockRange.toString();
     if (!snippet.trim()) return null;
@@ -6132,10 +7528,9 @@ var ReadingHighlighterPlugin = class extends import_obsidian13.Plugin {
    *
    * A multi-block selection is contiguous, though, so only its two ends need
    * locating. Anchor on the first and last blocks and apply a single edit
-   * across the span between them; `applyMarkdownModification` already walks a
-   * multi-line range line by line, keeping each line's `- ` or `#` prefix
-   * outside its highlight. Locating every block instead would be O(blocks)
-   * whole-file scans — minutes of frozen UI on a long article.
+   * across the span between them, which is written line by line. Locating
+   * every block instead would be O(blocks) whole-file scans — minutes of
+   * frozen UI on a long article.
    */
   async highlightSpanningBlocks(view, request, mode, payload) {
     if (!request.range || !view.file) return false;
@@ -6156,12 +7551,13 @@ var ReadingHighlighterPlugin = class extends import_obsidian13.Plugin {
     const start = head.start;
     const end = Math.max(head.end, tail.end);
     if (end <= start) return false;
+    if (!await this.readsAsSelected({ file: head.file, start, end }, request)) return false;
     await this.saveUndoState(head.file);
-    await this.applyMarkdownModification(head.file, "", start, end, mode, payload);
+    if (!await this.applyMarkdownModification(head.file, "", { start, end }, mode, payload)) return "nothing";
     return true;
   }
   async highlightSelection(view, selectionSnapshot) {
-    var _a;
+    var _a, _b;
     const sel = this.selectionFor(view);
     const request = this.buildSelectionRequest(view, selectionSnapshot);
     if (!request) {
@@ -6171,10 +7567,15 @@ var ReadingHighlighterPlugin = class extends import_obsidian13.Plugin {
     const scrollPos = getScroll(view);
     const mode = "highlight";
     const payload = "";
-    if (request.blocks.length > 1) {
+    const exact = await this.locateRendered(request);
+    if (!exact && request.blocks.length > 1) {
       const ok = await this.highlightSpanningBlocks(view, request, mode, payload);
       if (!ok) {
         this.handleSelectionFailure(view, request, "highlightSelection");
+        return;
+      }
+      if (ok === "nothing") {
+        this.notify(NOT_HIGHLIGHTABLE);
         return;
       }
       this.restoreScroll(view, scrollPos);
@@ -6182,26 +7583,21 @@ var ReadingHighlighterPlugin = class extends import_obsidian13.Plugin {
       this.noticeWithUndo("Highlighted.");
       return;
     }
-    const result = await this.logic.locateSelection(
-      view.file,
-      view,
-      request.snippet,
-      request.contextText,
-      request.occurrenceIndex,
-      request.withinBlock,
-      request.contextKind
-    );
+    const result = exact != null ? exact : await this.searchRequest(view, request);
     if (!result) {
       this.handleSelectionFailure(view, request, "highlightSelection");
       return;
     }
     const targetFile = result.file;
     await this.saveUndoState(targetFile);
-    await this.applyMarkdownModification(targetFile, "", result.start, result.end, mode, payload);
+    if (!await this.applyMarkdownModification(targetFile, "", (_a = result.spans) != null ? _a : result, mode, payload)) {
+      this.notify(NOT_HIGHLIGHTABLE);
+      return;
+    }
     this.restoreScroll(view, scrollPos);
     sel == null ? void 0 : sel.removeAllRanges();
     if (this.settings.enableHaptics && import_obsidian13.Platform.isMobile) {
-      (_a = navigator.vibrate) == null ? void 0 : _a.call(navigator, 10);
+      (_b = navigator.vibrate) == null ? void 0 : _b.call(navigator, 10);
     }
     this.noticeWithUndo("Highlighted.");
   }
@@ -6325,15 +7721,7 @@ ${appendString}`;
       return;
     }
     const scrollPos = getScroll(view);
-    const result = await this.logic.locateSelection(
-      view.file,
-      view,
-      request.snippet,
-      request.contextText,
-      request.occurrenceIndex,
-      request.withinBlock,
-      request.contextKind
-    );
+    const result = await this.locateRequest(view, request);
     if (!result) {
       this.handleSelectionFailure(view, request, "tagSelection");
       return;
@@ -6341,16 +7729,8 @@ ${appendString}`;
     const targetFile = result.file;
     await this.saveUndoState(targetFile);
     new TagSuggestModal(this, async (tag) => {
-      var _a;
-      const newResult = await this.logic.locateSelection(
-        view.file,
-        view,
-        request.snippet,
-        request.contextText,
-        request.occurrenceIndex,
-        request.withinBlock,
-        request.contextKind
-      );
+      var _a, _b;
+      const newResult = await this.locateRequest(view, request);
       if (!newResult) {
         this.notify("Selection lost - file may have changed.");
         return;
@@ -6358,9 +7738,12 @@ ${appendString}`;
       if (tag && this.settings.enableSmartTagSuggestions) {
         this.addRecentTag(tag);
       }
-      await this.applyMarkdownModification(targetFile, "", newResult.start, newResult.end, "tag", tag);
+      if (!await this.applyMarkdownModification(targetFile, "", (_a = newResult.spans) != null ? _a : newResult, "tag", tag)) {
+        this.notify(NOT_HIGHLIGHTABLE);
+        return;
+      }
       this.restoreScroll(view, scrollPos);
-      (_a = this.selectionFor(view)) == null ? void 0 : _a.removeAllRanges();
+      (_b = this.selectionFor(view)) == null ? void 0 : _b.removeAllRanges();
       this.noticeWithUndo("Tagged.");
     }).open();
   }
@@ -6375,55 +7758,47 @@ ${appendString}`;
     void this.saveData(this.settings);
   }
   async annotateSelection(view, selectionSnapshot) {
+    var _a;
     const request = this.buildSelectionRequest(view, selectionSnapshot);
     if (!request) {
       this.notify("No text selected.");
       return;
     }
     const scrollPos = getScroll(view);
-    const result = await this.logic.locateSelection(
-      view.file,
-      view,
-      request.snippet,
-      request.contextText,
-      request.occurrenceIndex,
-      request.withinBlock,
-      request.contextKind
-    );
+    const result = await this.locateRequest(view, request);
     if (!result) {
       this.handleSelectionFailure(view, request, "annotateSelection");
       return;
     }
     const targetFile = result.file;
+    const source = await this.app.vault.read(targetFile);
+    const selected = highlightable(source, (_a = result.spans) != null ? _a : [result]);
+    if (!selected) {
+      this.notify("There is no text of the note there to annotate.");
+      return;
+    }
     const finish = () => {
-      var _a;
+      var _a2;
       this.restoreScroll(view, scrollPos);
-      (_a = this.selectionFor(view)) == null ? void 0 : _a.removeAllRanges();
+      (_a2 = this.selectionFor(view)) == null ? void 0 : _a2.removeAllRanges();
     };
-    const annotated = annotatedHighlightAt(await this.app.vault.read(targetFile), result.start, result.end);
+    const annotated = annotatedHighlightAt(source, selected.start, selected.end);
     if (annotated) {
       this.editAnnotation(targetFile, annotated, finish);
       return;
     }
     const add = async (comment) => {
-      const newResult = await this.logic.locateSelection(
-        view.file,
-        view,
-        request.snippet,
-        request.contextText,
-        request.occurrenceIndex,
-        request.withinBlock,
-        request.contextKind
-      );
+      const newResult = await this.locateRequest(view, request);
       if (!newResult) {
         this.notify("Selection lost - file may have changed.");
         return;
       }
       await this.saveUndoState(targetFile);
-      const written = await this.app.vault.process(
-        targetFile,
-        (data) => addFootnoteToRaw(data, newResult.end, comment)
-      );
+      const written = await this.app.vault.process(targetFile, (data) => {
+        var _a2, _b, _c;
+        const end = (_c = (_b = highlightable(data, (_a2 = newResult.spans) != null ? _a2 : [newResult])) == null ? void 0 : _b.end) != null ? _c : newResult.end;
+        return addFootnoteToRaw(data, referencePosition(data, end), comment);
+      });
       await this.recordUndoResult(targetFile, written);
       finish();
       this.noticeWithUndo("Annotation added.");
@@ -6471,27 +7846,29 @@ ${appendString}`;
   }) {
     new HighlightEditModal(this, file, highlight, onApplied).open();
   }
-  /** Delete one highlight, leaving its text in place. */
-  async removeHighlight(file, highlight) {
+  /** Delete one highlight, leaving its text in place; with `everything`, its tags and annotation too. */
+  async removeHighlight(file, highlight, everything = false) {
     await this.saveUndoState(file);
     let found = false;
     const written = await this.app.vault.process(file, (data) => {
       const current = locateHighlight(parseHighlights(data), highlight);
       found = current !== null;
-      return removeHighlightFromRaw(data, current);
+      return everything ? removeHighlightAndExtrasFromRaw(data, current) : removeHighlightFromRaw(data, current);
     });
     if (!found) {
       this.notify("Highlight not found (it may have moved).");
       return;
     }
     await this.recordUndoResult(file, written);
-    this.noticeWithUndo("Highlight removed.");
+    const removed = ["Highlight", ...everything ? extrasOf(highlight) : []];
+    this.noticeWithUndo(`${joinWords(removed)} removed.`);
   }
   async copyHighlightText(text) {
     const ok = await this.writeClipboardText(text.trim());
     this.notify(ok ? "Copied to clipboard." : "Failed to copy.");
   }
   async removeHighlightSelection(view, selectionSnapshot) {
+    var _a;
     const sel = this.selectionFor(view);
     const request = this.buildSelectionRequest(view, selectionSnapshot);
     if (!request) {
@@ -6499,22 +7876,17 @@ ${appendString}`;
       return;
     }
     const scrollPos = getScroll(view);
-    const result = await this.logic.locateSelection(
-      view.file,
-      view,
-      request.snippet,
-      request.contextText,
-      request.occurrenceIndex,
-      request.withinBlock,
-      request.contextKind
-    );
+    const result = await this.locateRequest(view, request);
     if (!result) {
       this.handleSelectionFailure(view, request, "removeHighlightSelection");
       return;
     }
     const targetFile = result.file;
     await this.saveUndoState(targetFile);
-    await this.applyMarkdownModification(targetFile, "", result.start, result.end, "remove");
+    if (!await this.applyMarkdownModification(targetFile, "", (_a = result.spans) != null ? _a : result, "remove")) {
+      this.notify("No highlight there.");
+      return;
+    }
     this.noticeWithUndo("Highlighting removed.");
     this.restoreScroll(view, scrollPos);
     sel == null ? void 0 : sel.removeAllRanges();
@@ -6529,10 +7901,10 @@ ${appendString}`;
       this.notify("No highlights to remove.");
       return;
     }
-    const count = result.removedCount;
+    const count2 = result.removedCount;
     const confirmed = await confirmAction(this.app, {
       title: "Remove all highlights?",
-      message: `This removes ${count} highlight${count === 1 ? "" : "s"} from "${file.basename}". The text stays.`,
+      message: `This removes ${count2} highlight${count2 === 1 ? "" : "s"} from "${file.basename}". The text stays.`,
       confirmText: "Remove highlights"
     });
     if (!confirmed) return;
@@ -6563,16 +7935,16 @@ ${appendString}`;
   async removeAllAnnotations(file) {
     const raw = await this.app.vault.read(file);
     const footnotes = [...parseFootnotes(raw).values()];
-    const count = footnotes.length;
-    if (!count) {
+    const count2 = footnotes.length;
+    if (!count2) {
       this.notify("No annotations to remove.");
       return;
     }
     const shown = footnotes.slice(0, 8).map((f) => `[^${f.id}] ${f.text}`.slice(0, 120));
-    if (count > shown.length) shown.push(`\u2026and ${count - shown.length} more`);
+    if (count2 > shown.length) shown.push(`\u2026and ${count2 - shown.length} more`);
     const confirmed = await confirmAction(this.app, {
       title: "Remove all annotations?",
-      message: `This removes all ${count} footnote${count === 1 ? "" : "s"} in "${file.basename}", with their references. Citations are footnotes too and are removed with them.`,
+      message: `This removes all ${count2} footnote${count2 === 1 ? "" : "s"} in "${file.basename}", with their references. Citations are footnotes too and are removed with them.`,
       details: shown,
       confirmText: "Remove annotations"
     });
@@ -6680,26 +8052,23 @@ ${appendString}`;
     sel == null ? void 0 : sel.removeAllRanges();
   }
   async applyColorHighlight(view, color, autoTag = "", selectionSnapshot) {
+    var _a;
     const sel = this.selectionFor(view);
     const request = this.buildSelectionRequest(view, selectionSnapshot);
     if (!request) return;
     const scrollPos = getScroll(view);
-    const result = await this.logic.locateSelection(
-      view.file,
-      view,
-      request.snippet,
-      request.contextText,
-      request.occurrenceIndex,
-      request.withinBlock,
-      request.contextKind
-    );
+    const result = await this.locateRequest(view, request);
     if (!result) {
       this.handleSelectionFailure(view, request, "applyColorHighlight", color);
       return;
     }
     const targetFile = result.file;
     await this.saveUndoState(targetFile);
-    await this.applyMarkdownModification(targetFile, result.raw, result.start, result.end, "color", color, autoTag);
+    const spans = (_a = result.spans) != null ? _a : result;
+    if (!await this.applyMarkdownModification(targetFile, result.raw, spans, "color", color, autoTag)) {
+      this.notify(NOT_HIGHLIGHTABLE);
+      return;
+    }
     this.restoreScroll(view, scrollPos);
     sel == null ? void 0 : sel.removeAllRanges();
     this.noticeWithUndo("Highlighted.");
@@ -6840,45 +8209,6 @@ ${prefix}`);
     }
     return toDisplayString(value).trim();
   }
-  splitMarkdownLine(line) {
-    const indentMatch = line.match(/^\s*/);
-    const indent = indentMatch ? indentMatch[0] : "";
-    let remainder = line.substring(indent.length);
-    let prefix = "";
-    const heading = /^#{1,6}[ \t]+/;
-    const prefixPatterns = [
-      /^>\s*/,
-      heading,
-      /^-[ \t]\[[ xX]\][ \t]+/,
-      // A marker alone on its line is an empty list item.
-      /^[-*+](?:[ \t]+|$)/,
-      /^\d{1,3}[.)](?:[ \t]+|$)/,
-      /^\[\^[^\]]+\]:\s*/,
-      /^\[![^\]]+\]\s*/
-    ];
-    let matched = true;
-    while (matched && remainder) {
-      matched = false;
-      for (const pattern of prefixPatterns) {
-        const match = remainder.match(pattern);
-        if (match) {
-          prefix += match[0];
-          remainder = remainder.substring(match[0].length);
-          matched = pattern !== heading;
-          break;
-        }
-      }
-    }
-    return { indent, prefix, content: remainder };
-  }
-  getLineStart(raw, offset) {
-    const lineBreak = raw.lastIndexOf("\n", Math.max(0, offset - 1));
-    return lineBreak === -1 ? 0 : lineBreak + 1;
-  }
-  getLineEnd(raw, offset) {
-    const lineBreak = raw.indexOf("\n", offset);
-    return lineBreak === -1 ? raw.length : lineBreak;
-  }
   needsYamlQuotes(value) {
     const trimmedValue = String(value || "").trim();
     return FRONTMATTER_NEEDS_QUOTES_RE.test(trimmedValue) || /^\d/.test(trimmedValue) || FRONTMATTER_RESERVED_RE.test(trimmedValue);
@@ -6893,271 +8223,29 @@ ${prefix}`);
     }
     return this.needsYamlQuotes(normalized) ? `"${normalized.replace(/"/g, '\\"')}"` : normalized;
   }
-  /** The full line of `raw` containing `offset`. */
-  lineContaining(raw, offset) {
-    return raw.substring(this.getLineStart(raw, offset), this.getLineEnd(raw, offset));
-  }
   /**
-   * Cell ranges of a table row, split on unescaped pipes only.
-   *
-   * `\|` is an escaped pipe: it is content, not a column boundary. Splitting
-   * on it tears wiki links (`[[Note\|Alias]]`) and code spans (`` `a \| b` ``)
-   * in half and writes a marker into the middle of them.
+   * Highlight, tag or clear what `range` covers in `file`, given as its text
+   * or read from it. False when there was nothing to write: only code, an
+   * image or the like, or no highlight to remove.
    */
-  splitTableCells(line) {
-    const cells = [];
-    let cursor = 0;
-    for (let i = 0; i < line.length; i++) {
-      if (line[i] === "\\") {
-        i++;
-        continue;
-      }
-      if (line[i] === "|") {
-        cells.push({ start: cursor, end: i });
-        cursor = i + 1;
-      }
-    }
-    cells.push({ start: cursor, end: line.length });
-    return cells;
-  }
-  /**
-   * Rewrite one table row, wrapping only the cells the selection covers.
-   *
-   * Highlighting a row cannot be done by wrapping the selected span: a `==`
-   * pair spanning a `|` swallows the column boundary and the table stops
-   * rendering as a table. Each covered cell gets its own pair instead.
-   */
-  applyToTableRow(line, lineStart, selectionStart, selectionEnd, mode, color) {
-    const cells = this.splitTableCells(line);
-    const pieces = [];
-    cells.forEach((cell, index) => {
-      const text = line.substring(cell.start, cell.end);
-      const stripped = stripHighlightMarkers(text.replace(/<mark[^>]*>/g, "").replace(/<\/mark>/g, ""));
-      const trimmed = stripped.trim();
-      const isEdge = index === 0 || index === cells.length - 1;
-      let contentStart = cell.start;
-      let contentEnd = cell.end;
-      while (contentStart < contentEnd && /\s/.test(line[contentStart])) contentStart++;
-      while (contentEnd > contentStart && /\s/.test(line[contentEnd - 1])) contentEnd--;
-      const covered = lineStart + contentEnd > selectionStart && lineStart + contentStart < selectionEnd;
-      if (isEdge || !trimmed || !covered || mode === "remove") {
-        pieces.push(mode === "remove" ? stripped : covered && !isEdge ? stripped : text);
-        return;
-      }
-      pieces.push(wrapHighlight(stripped, color));
-    });
-    return pieces.join("|");
-  }
-  isTableAlignmentRow(line) {
-    return /^\s*\|(\s*:?-+:?\s*\|)+\s*$/.test(line);
-  }
-  isTableDataRow(line) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("|")) return false;
-    if (this.isTableAlignmentRow(line)) return false;
-    return (trimmed.match(/\|/g) || []).length >= 2;
-  }
-  async applyMarkdownModification(file, raw, start, end, mode, payload = "", autoTag = "") {
+  async applyMarkdownModification(file, raw, range2, mode, payload = "", autoTag = "") {
     if (!raw) {
       raw = await this.app.vault.read(file);
     }
-    let expandedStart = start;
-    let expandedEnd = end;
-    const existingHighlights = parseHighlights(raw).highlights;
-    const markerStarts = new Set(existingHighlights.flatMap((h) => [h.openTagStart, h.closeTagStart]));
-    let bodyStart = 0;
-    if (raw.startsWith("---")) {
-      const secondDash = raw.indexOf("---", 3);
-      if (secondDash !== -1) {
-        bodyStart = secondDash + 3;
-      }
-    }
-    let expanded = true;
-    while (expanded) {
-      expanded = false;
-      const preceding = raw.substring(0, expandedStart);
-      const matchBack = preceding.match(/(<mark[^>]*>|\*\*|==|~~|\*|_|\[\[|\[\^[^\]]+\]:?\s?|[([{"'«“‘‹])$/);
-      const backIsText = (matchBack == null ? void 0 : matchBack[0]) === "==" && !markerStarts.has(expandedStart - 2);
-      if (matchBack && !backIsText && expandedStart > bodyStart) {
-        const newStart = expandedStart - matchBack[0].length;
-        if (newStart >= bodyStart) {
-          expandedStart = newStart;
-          expanded = true;
-        }
-      }
-      const following = raw.substring(expandedEnd);
-      const matchForward = following.match(
-        /^(<\/mark>|\*\*|==|~~|\*|_|\]\]|\]\([^)]+\)|\[\^[^\]]+\]|[.?!,;:]["']?|[)\]}"'»”’›.?!,;:][ \t]?)/
-      );
-      if (matchForward && !(matchForward[0] === "==" && !markerStarts.has(expandedEnd))) {
-        expandedEnd += matchForward[0].length;
-        expanded = true;
-      }
-    }
-    const linkScanStart = this.getLineStart(raw, expandedStart);
-    const linkScan = raw.substring(linkScanStart, this.getLineEnd(raw, expandedEnd));
-    for (const link of linkScan.matchAll(/!?\[\[(?:[^\]\n]|\](?!\]))*\]\]/g)) {
-      const linkStart = linkScanStart + link.index;
-      const linkEnd = linkStart + link[0].length;
-      if (linkStart < expandedStart && expandedStart < linkEnd) expandedStart = linkStart;
-      if (linkStart < expandedEnd && expandedEnd < linkEnd) expandedEnd = linkEnd;
-    }
-    let mergedColor = null;
-    let mergedAny = false;
-    if (mode === "highlight" || mode === "color" || mode === "tag" || mode === "remove") {
-      for (const existing of existingHighlights) {
-        const overlaps = existing.openTagStart < expandedEnd && existing.closeTagEnd > expandedStart;
-        if (!overlaps) continue;
-        if (!mergedAny) mergedColor = existing.color;
-        mergedAny = true;
-        expandedStart = Math.min(expandedStart, existing.openTagStart);
-        expandedEnd = Math.max(expandedEnd, existing.closeTagEnd);
-      }
-    }
-    const color = mode === "color" && isHighlightColor(payload) ? payload : mergedAny ? mergedColor : this.settings.defaultHighlightColor || null;
-    const selectionStart = expandedStart;
-    const selectionEnd = expandedEnd;
-    if (this.isTableDataRow(this.lineContaining(raw, expandedStart)) || this.isTableDataRow(this.lineContaining(raw, expandedEnd))) {
-      expandedStart = this.getLineStart(raw, expandedStart);
-      expandedEnd = this.getLineEnd(raw, expandedEnd);
-    }
-    const selectedText = raw.substring(expandedStart, expandedEnd);
-    const newline = raw.includes("\r\n") ? "\r\n" : "\n";
-    const lines = selectedText.split(/\r?\n/);
-    const lineOffsets = [];
-    let runningOffset = expandedStart;
-    for (const line of lines) {
-      lineOffsets.push(runningOffset);
-      runningOffset += line.length + newline.length;
-    }
-    let fullTag = "";
+    const spans = Array.isArray(range2) ? range2 : [range2];
     const sanitizeTag = (t) => t.trim().replace(/^#/, "").replace(/\s+/g, "_");
-    if (mode === "tag" && payload) {
-      const prefix = this.settings.defaultTagPrefix ? sanitizeTag(this.settings.defaultTagPrefix) : "";
-      const cleanPayload = payload.split(/\s+/).map(sanitizeTag).filter((t) => t).map((t) => `#${t}`).join(" ");
-      if (prefix) {
-        fullTag = `#${sanitizeTag(prefix)} ${cleanPayload}`;
-      } else {
-        fullTag = cleanPayload;
-      }
-    } else if ((mode === "highlight" || mode === "color") && this.settings.defaultTagPrefix) {
-      const autoTagSetting = sanitizeTag(this.settings.defaultTagPrefix);
-      if (autoTagSetting) {
-        fullTag = `#${autoTagSetting}`;
-      }
-    }
-    if (autoTag) {
-      const cleanAutoTag = sanitizeTag(autoTag);
-      fullTag = fullTag ? `${fullTag} #${cleanAutoTag}` : `#${cleanAutoTag}`;
-    }
-    const markerRanges = existingHighlights.filter((h) => h.openTagStart >= expandedStart && h.closeTagEnd <= expandedEnd).flatMap((h) => [
-      [h.openTagStart, h.openTagEnd],
-      [h.closeTagStart, h.closeTagEnd]
-    ]);
-    const withoutMarkers = (line, lineStart) => {
-      let out = "";
-      for (let k = 0; k < line.length; k++) {
-        const at = lineStart + k;
-        if (!markerRanges.some(([a, b]) => at >= a && at < b)) out += line[k];
-      }
-      return out;
+    const tags = [];
+    if (this.settings.defaultTagPrefix && mode !== "remove") tags.push(this.settings.defaultTagPrefix);
+    if (mode === "tag") tags.push(...payload.split(/\s+/));
+    if (autoTag) tags.push(autoTag);
+    const tagText = tags.map(sanitizeTag).filter(Boolean).map((t) => `#${t} `).join("");
+    const marker = (merged) => {
+      const kept = merged === void 0 ? this.settings.defaultHighlightColor || null : merged;
+      const color = mode === "color" && isHighlightColor(payload) ? payload : kept;
+      return `==${color ? COLOR_EMOJI[color] : ""}`;
     };
-    const keptOffsets = (line, lineStart) => {
-      const offsets = [];
-      for (let k = 0; k < line.length; k++) {
-        const at = lineStart + k;
-        if (!markerRanges.some(([a, b]) => at >= a && at < b)) offsets.push(at);
-      }
-      return offsets;
-    };
-    const crossLineDelimiters = /* @__PURE__ */ new Set();
-    if (mode === "highlight" || mode === "tag" || mode === "color") {
-      for (const block of splitSourceBlocks(raw)) {
-        if (block.end <= expandedStart || block.start >= expandedEnd) continue;
-        const text = raw.substring(block.start, block.end);
-        if (!text.includes("\n")) continue;
-        const paragraph = text.replace(/^[ \t]*(?:>[ \t]?)+/gm, (m) => " ".repeat(m.length));
-        for (const pair of emphasisPairs(paragraph)) {
-          if (!paragraph.slice(pair.open[1], pair.close[0]).includes("\n")) continue;
-          for (const [a, b] of [pair.open, pair.close]) {
-            for (let k = a; k < b; k++) crossLineDelimiters.add(block.start + k);
-          }
-        }
-      }
-    }
-    const lineHead = raw.substring(this.getLineStart(raw, expandedStart), expandedStart);
-    const lineTail = raw.substring(expandedEnd, this.getLineEnd(raw, expandedEnd));
-    const processLine = (line, lineIndex) => {
-      var _a, _b;
-      let cleanLine = line.replace(/<mark[^>]*>/g, "").replace(/<\/mark>/g, "");
-      if (this.isTableAlignmentRow(line)) return line;
-      if (this.isTableDataRow(line)) {
-        return this.applyToTableRow(line, lineOffsets[lineIndex], selectionStart, selectionEnd, mode, color);
-      }
-      if (mode === "highlight" || mode === "color" || mode === "tag" || mode === "remove") {
-        cleanLine = withoutMarkers(line, lineOffsets[lineIndex]);
-      } else if (mode === "bold") {
-        cleanLine = cleanLine.split("**").join("");
-      } else if (mode === "italic") {
-        cleanLine = cleanLine.split("*").join("");
-      }
-      if (mode === "remove") return cleanLine;
-      const atLineStart = lineIndex > 0 || !lineHead.trim();
-      const rest = lineIndex === lines.length - 1 ? lineTail : "";
-      const markers = atLineStart ? this.splitMarkdownLine(cleanLine + rest) : null;
-      const markerLength = markers ? Math.min(markers.indent.length + markers.prefix.length, cleanLine.length) : 0;
-      const indent = cleanLine.slice(0, markerLength);
-      const prefix = "";
-      const content = cleanLine.slice(markerLength);
-      if (!content.trim()) return line;
-      const leadWS = ((_a = content.match(/^(\s*)/)) == null ? void 0 : _a[1]) || "";
-      const trailWS = ((_b = content.match(/(\s*)$/)) == null ? void 0 : _b[1]) || "";
-      const actualContent = content.substring(leadWS.length, content.length - trailWS.length);
-      if (!actualContent) return line;
-      const tagStr = fullTag ? `${fullTag} ` : "";
-      let wrappedContent = actualContent;
-      if (mode === "highlight" || mode === "tag" || mode === "color") {
-        const before = lineIndex === 0 ? lineHead : "";
-        const after = lineIndex === lines.length - 1 ? lineTail : "";
-        const head = `${before}${indent}${prefix}${leadWS}`;
-        const lineStart = lineOffsets[lineIndex];
-        const firstChar = lineStart + (line.length - line.trimStart().length);
-        const afterLastChar = lineStart + line.trimEnd().length;
-        const markerAtEdge = lineIndex === 0 && markerRanges.some(([a]) => a === firstChar) || lineIndex === lines.length - 1 && markerRanges.some(([, b]) => b === afterLastChar);
-        const contextOffsets = [
-          ...Array.from({ length: before.length }, (_, k) => expandedStart - before.length + k),
-          ...keptOffsets(line, lineOffsets[lineIndex]),
-          ...Array.from({ length: after.length }, (_, k) => expandedEnd + k)
-        ];
-        const crossLine = contextOffsets.flatMap((at, k) => crossLineDelimiters.has(at) ? [k] : []);
-        const written = highlightInLine(
-          `${head}${actualContent}${trailWS}${after}`,
-          head.length,
-          head.length + actualContent.length,
-          `==${color ? COLOR_EMOJI[color] : ""}`,
-          tagStr,
-          markerAtEdge,
-          crossLine
-        );
-        return { whole: written };
-      } else if (mode === "bold") {
-        wrappedContent = `**${actualContent}**`;
-      } else if (mode === "italic") {
-        wrappedContent = `*${actualContent}*`;
-      }
-      return `${indent}${prefix}${leadWS}${tagStr}${wrappedContent}${trailWS}`;
-    };
-    const processedLines = lines.map((line, lineIndex) => {
-      const result = processLine(line, lineIndex);
-      if (typeof result !== "string") return result.whole;
-      const before = lineIndex === 0 ? lineHead : "";
-      const after = lineIndex === lines.length - 1 ? lineTail : "";
-      return `${before}${result}${after}`;
-    });
-    const replaceBlock = processedLines.join(newline);
-    const replaceStart = expandedStart - lineHead.length;
-    const replaceEnd = expandedEnd + lineTail.length;
-    const newContent = raw.substring(0, replaceStart) + replaceBlock + raw.substring(replaceEnd);
+    const newContent = mode === "remove" ? removeHighlights(raw, spans) : writeHighlights(raw, spans, { marker, tags: tagText });
+    if (newContent === null) return false;
     await this.app.vault.modify(file, newContent);
     if (mode !== "remove" && this.settings.enableFrontmatterTag && this.settings.frontmatterTag) {
       const targetTag = this.formatFrontmatterTag(this.settings.frontmatterTag);
@@ -7191,6 +8279,7 @@ ${prefix}`);
       }
     }
     await this.recordUndoResult(file);
+    return true;
   }
   restoreScroll(view, pos) {
     window.requestAnimationFrame(() => {
